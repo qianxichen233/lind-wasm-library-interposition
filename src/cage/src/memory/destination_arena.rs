@@ -27,12 +27,10 @@
 
 use std::env;
 
-use sysdefs::constants::fs_const::{
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, PAGESHIFT, PAGESIZE, PROT_READ, PROT_WRITE,
-};
+use sysdefs::constants::fs_const::{PAGESHIFT, PAGESIZE};
 
 use crate::cage::{get_cage, Cage};
-use crate::memory::vmmap::{MemoryBackingType, VmmapOps};
+use crate::memory::vmmap::VmmapOps;
 
 /// An engineering starting point, not a measured workload requirement.
 /// Overridable via `LIND_DESTINATION_ARENA_CAPACITY` (bytes) so a test can
@@ -106,23 +104,35 @@ impl DestinationArena {
 }
 
 /// Creates this destination cage's one backing mapping, sized to
-/// `capacity` bytes, and registers it in the cage's own `vmmap` exactly
-/// the way an ordinary anonymous `mmap()` syscall would (private,
-/// read/write, non-executable) -- see `rawposix::fs_calls::mmap_syscall`
-/// for the equivalent guest-facing path this mirrors. A cage's wasm32
-/// address range is reserved-but-unbacked host address space until
-/// something maps real pages into it (`fork_vmmap`, in this same module,
-/// relies on the same fact: it treats a region's protection as `PROT_NONE`
-/// by default and `mprotect`s it before touching it), so this must
-/// perform a real host `mmap`, not just update `vmmap`'s bookkeeping.
+/// `capacity` bytes, the same way the stack-arena setup in
+/// `wasmtime::runtime::instance` maps a cage's own memory at
+/// instantiation: find a free gap in this cage's `vmmap`, then issue the
+/// mapping as a real `MAP_FIXED` anonymous mmap through `create_mapping`
+/// -- the same `threei::make_syscall(MMAP_SYSCALL, ...)` path a guest's
+/// own `mmap()` call goes through (`rawposix::fs_calls::mmap_syscall`),
+/// which registers the resulting `vmmap` entry itself. This module stays
+/// unaware of `make_syscall`/`mmap_syscall` by construction -- `cage` is a
+/// dependency of `threei`, so it cannot call back into it -- `create_mapping`
+/// is supplied by the caller (`threei::reserve_destination_buffer`) instead.
+///
+/// A cage's wasm32 address range is reserved-but-unbacked host address
+/// space until something maps real pages into it (`fork_vmmap`, in this
+/// same module, relies on the same fact: it treats a region's protection
+/// as `PROT_NONE` by default and `mprotect`s it before touching it), so
+/// this must perform a real mapping, not just update `vmmap`'s bookkeeping
+/// directly.
 ///
 /// Not safe against a concurrent, unrelated `mmap`/`brk` on this SAME
 /// cage from another OS thread: the gap search below runs under a read
-/// lock that is released before the real `mmap` call, so such a call
+/// lock that is released before `create_mapping` runs, so such a call
 /// could pick the same gap before this one registers it. Callers must
 /// not invoke this concurrently with other address-space mutation on the
 /// same destination cage.
-fn create_arena_mapping(cage: &Cage, capacity: u32) -> Result<u32, DestinationReserveError> {
+fn create_arena_mapping(
+    cage: &Cage,
+    capacity: u32,
+    create_mapping: impl FnOnce(u64, u32, u32) -> i32,
+) -> Result<u32, DestinationReserveError> {
     let npages = (capacity as u64).div_ceil(PAGESIZE as u64) as u32;
 
     let vmmap = cage.vmmap.read();
@@ -130,7 +140,6 @@ fn create_arena_mapping(cage: &Cage, capacity: u32) -> Result<u32, DestinationRe
         .find_map_space(npages, 1)
         .ok_or(DestinationReserveError::MappingFailed)?;
     let useraddr = (space.start() << PAGESHIFT) as u32;
-    let sysaddr = vmmap.user_to_sys(useraddr);
     drop(vmmap);
 
     if useraddr == 0 {
@@ -141,40 +150,18 @@ fn create_arena_mapping(cage: &Cage, capacity: u32) -> Result<u32, DestinationRe
         return Err(DestinationReserveError::MappingFailed);
     }
 
-    // SAFETY: `sysaddr` was translated from a user address this cage's
-    // own vmmap, under a read lock now released, reported as free. No
-    // other mutation of this cage's address space is assumed to be
-    // running concurrently (see this function's own doc). `MAP_FIXED`
-    // here creates a fresh anonymous mapping at that exact host address
-    // rather than relying on any existing protection state.
-    let mapped = unsafe {
-        libc::mmap(
-            sysaddr as *mut libc::c_void,
-            npages as usize * PAGESIZE as usize,
-            PROT_READ | PROT_WRITE,
-            (MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS) as i32,
-            -1,
-            0,
-        )
-    };
-    if mapped == libc::MAP_FAILED {
+    let length = npages as u32 * PAGESIZE;
+    let ret = create_mapping(cage.cageid, useraddr, length);
+    // `mmap_syscall` returns the mapped address as `useraddr as i32` on
+    // success (since the request was MAP_FIXED) -- legitimately negative
+    // once reinterpreted as signed when `useraddr` sits in the upper half
+    // of the 32-bit address space, which `find_map_space`'s own high-end
+    // bias makes the common case, not a failure. Any real failure returns
+    // one of the small negative errno values from `handle_errno`/
+    // `syscall_error`, which can never equal `useraddr` as a u32.
+    if ret as u32 != useraddr {
         return Err(DestinationReserveError::MappingFailed);
     }
-
-    let mut vmmap = cage.vmmap.write();
-    vmmap
-        .add_entry_with_overwrite(
-            useraddr >> PAGESHIFT,
-            npages,
-            PROT_READ | PROT_WRITE,
-            PROT_READ | PROT_WRITE,
-            (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as i32,
-            MemoryBackingType::Anonymous,
-            0,
-            0,
-            cage.cageid,
-        )
-        .map_err(|_| DestinationReserveError::MappingFailed)?;
 
     Ok(useraddr)
 }
@@ -203,10 +190,18 @@ fn create_arena_mapping(cage: &Cage, capacity: u32) -> Result<u32, DestinationRe
 /// holds even for the very first reservation a cage ever receives: an
 /// oversized initial request is rejected before any backing mapping is
 /// created, not after.
+///
+/// `create_mapping(cageid, useraddr, length_bytes) -> i32` performs the
+/// real `MAP_FIXED` anonymous mapping for the arena's one backing region,
+/// the only time this function ever needs one (see `create_arena_mapping`'s
+/// own doc for why it is injected here rather than called directly: this
+/// module cannot depend on `threei::make_syscall` without creating a
+/// circular crate dependency).
 pub fn reserve_destination(
     cageid: u64,
     bytes: u32,
     alignment: u32,
+    create_mapping: impl FnOnce(u64, u32, u32) -> i32,
 ) -> Result<u32, DestinationReserveError> {
     if alignment == 0 || !alignment.is_power_of_two() || alignment > PAGESIZE {
         return Err(DestinationReserveError::InvalidAlignment);
@@ -236,7 +231,7 @@ pub fn reserve_destination(
     }
 
     if slot.is_none() {
-        let base = create_arena_mapping(&cage, capacity)?;
+        let base = create_arena_mapping(&cage, capacity, create_mapping)?;
         *slot = Some(DestinationArena {
             base,
             capacity,
@@ -257,7 +252,7 @@ pub fn reserve_destination(
 mod tests {
     use super::*;
     use crate::cage::{add_cage, cagetable_init, remove_cage};
-    use crate::memory::vmmap::Vmmap;
+    use crate::memory::vmmap::{MemoryBackingType, Vmmap};
     use crate::timer::IntervalTimer;
     use dashmap::DashMap;
     use parking_lot::{Mutex, RwLock};
@@ -265,6 +260,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::Arc;
     use std::sync::Once;
+    use sysdefs::constants::fs_const::{MAP_PRIVATE, PROT_READ, PROT_WRITE};
 
     static INIT: Once = Once::new();
 
@@ -381,12 +377,53 @@ mod tests {
         result
     }
 
+    /// Test double for `reserve_destination`'s injected `create_mapping`
+    /// closure. The real one (`threei::reserve_destination_buffer`) routes
+    /// through `threei::make_syscall(MMAP_SYSCALL, ...)`, which these unit
+    /// tests cannot reach (`threei` depends on `cage`, not the other way
+    /// around). Performs the same real `MAP_FIXED` mmap and `vmmap`
+    /// registration directly instead, against the test cage's own
+    /// `TestCage`-reserved host address range, so the tests still exercise
+    /// a genuinely mapped, writable region -- not just bookkeeping.
+    fn test_create_mapping(cageid: u64, useraddr: u32, length: u32) -> i32 {
+        let cage = get_cage(cageid).expect("test cage still exists");
+        let sysaddr = cage.vmmap.read().user_to_sys(useraddr);
+        let mapped = unsafe {
+            libc::mmap(
+                sysaddr as *mut libc::c_void,
+                length as usize,
+                PROT_READ | PROT_WRITE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return -1;
+        }
+        cage.vmmap
+            .write()
+            .add_entry_with_overwrite(
+                useraddr >> PAGESHIFT,
+                length >> PAGESHIFT,
+                PROT_READ | PROT_WRITE,
+                PROT_READ | PROT_WRITE,
+                (MAP_PRIVATE | libc::MAP_ANONYMOUS as u32) as i32,
+                MemoryBackingType::Anonymous,
+                0,
+                0,
+                cageid,
+            )
+            .expect("vmmap entry registration for a freshly mapped, previously free region");
+        useraddr as i32
+    }
+
     #[test]
     #[serial_test::serial]
     fn unknown_cage_is_rejected() {
         let _cage = TestCage::new(101);
         assert_eq!(
-            reserve_destination(1_999_999, 16, 8),
+            reserve_destination(1_999_999, 16, 8, test_create_mapping),
             Err(DestinationReserveError::UnknownCage)
         );
     }
@@ -397,7 +434,7 @@ mod tests {
         let _cage = TestCage::new(102);
         for bad in [0u32, 3, 5, PAGESIZE * 2] {
             assert_eq!(
-                reserve_destination(102, 16, bad),
+                reserve_destination(102, 16, bad, test_create_mapping),
                 Err(DestinationReserveError::InvalidAlignment),
                 "alignment {bad} should have been rejected"
             );
@@ -409,10 +446,11 @@ mod tests {
     fn exact_fit_succeeds_and_consumes_all_capacity() {
         let _cage = TestCage::new(103);
         with_capacity(64, || {
-            let addr = reserve_destination(103, 64, 8).expect("exact-fit reservation");
+            let addr = reserve_destination(103, 64, 8, test_create_mapping)
+                .expect("exact-fit reservation");
             assert_ne!(addr, 0);
             assert_eq!(
-                reserve_destination(103, 1, 1),
+                reserve_destination(103, 1, 1, test_create_mapping),
                 Err(DestinationReserveError::Exhausted),
                 "capacity was exactly consumed by the first reservation"
             );
@@ -424,13 +462,15 @@ mod tests {
     fn alignment_padding_advances_the_cursor() {
         let _cage = TestCage::new(104);
         with_capacity(64, || {
-            let first = reserve_destination(104, 1, 1).expect("first reservation");
+            let first =
+                reserve_destination(104, 1, 1, test_create_mapping).expect("first reservation");
             // The next reservation asks for 16-byte alignment; the cursor
             // sits at `first + 1`, which is not 16-aligned, so the second
             // address must be strictly greater than `first + 1` to prove
             // padding was actually inserted rather than silently
             // misaligning the result.
-            let second = reserve_destination(104, 1, 16).expect("second reservation");
+            let second =
+                reserve_destination(104, 1, 16, test_create_mapping).expect("second reservation");
             assert!(
                 second > first + 1,
                 "expected alignment padding between reservations"
@@ -444,16 +484,18 @@ mod tests {
     fn exhaustion_leaves_the_cursor_unchanged() {
         let _cage = TestCage::new(105);
         with_capacity(32, || {
-            let first = reserve_destination(105, 16, 1).expect("fits in 32 bytes");
+            let first =
+                reserve_destination(105, 16, 1, test_create_mapping).expect("fits in 32 bytes");
             assert_eq!(
-                reserve_destination(105, 100, 1),
+                reserve_destination(105, 100, 1, test_create_mapping),
                 Err(DestinationReserveError::Exhausted)
             );
             // The failed reservation above must not have advanced the
             // cursor: a reservation that fits in the remaining 16 bytes
             // should still succeed, and must land immediately after
             // `first`, not after the rejected 100-byte request.
-            let third = reserve_destination(105, 8, 1).expect("remaining capacity intact");
+            let third = reserve_destination(105, 8, 1, test_create_mapping)
+                .expect("remaining capacity intact");
             assert_eq!(
                 third,
                 first + 16,
@@ -467,9 +509,11 @@ mod tests {
     fn zero_length_reserves_a_nonzero_placeholder() {
         let _cage = TestCage::new(106);
         with_capacity(64, || {
-            let a = reserve_destination(106, 0, 1).expect("zero-length placeholder");
+            let a = reserve_destination(106, 0, 1, test_create_mapping)
+                .expect("zero-length placeholder");
             assert_ne!(a, 0);
-            let b = reserve_destination(106, 0, 1).expect("second zero-length placeholder");
+            let b = reserve_destination(106, 0, 1, test_create_mapping)
+                .expect("second zero-length placeholder");
             assert_ne!(
                 a, b,
                 "each zero-length placeholder must still consume distinct capacity"
@@ -486,9 +530,10 @@ mod tests {
         // (non-zero) `used` -- proving the overflow check runs on the
         // actual running total, not just on `bytes` in isolation.
         with_capacity(64, || {
-            reserve_destination(107, 8, 1).expect("prime the arena with a nonzero cursor");
+            reserve_destination(107, 8, 1, test_create_mapping)
+                .expect("prime the arena with a nonzero cursor");
             assert_eq!(
-                reserve_destination(107, u32::MAX, 1),
+                reserve_destination(107, u32::MAX, 1, test_create_mapping),
                 Err(DestinationReserveError::Overflow)
             );
         });
@@ -499,8 +544,10 @@ mod tests {
     fn lazily_created_once_and_reused_across_calls() {
         let _cage = TestCage::new(108);
         with_capacity(64, || {
-            let first = reserve_destination(108, 4, 4).expect("creates the arena");
-            let second = reserve_destination(108, 4, 4).expect("reuses the same arena");
+            let first =
+                reserve_destination(108, 4, 4, test_create_mapping).expect("creates the arena");
+            let second =
+                reserve_destination(108, 4, 4, test_create_mapping).expect("reuses the same arena");
             assert_eq!(
                 first & !(PAGESIZE - 1),
                 second & !(PAGESIZE - 1),
@@ -516,7 +563,7 @@ mod tests {
         let _cage = TestCage::new(cageid);
         with_capacity(64, || {
             assert_eq!(
-                reserve_destination(cageid, 65, 1),
+                reserve_destination(cageid, 65, 1, test_create_mapping),
                 Err(DestinationReserveError::Exhausted)
             );
             let cage = get_cage(cageid).expect("test cage still exists");
@@ -539,8 +586,10 @@ mod tests {
         let _cage_a = TestCage::new(cage_a);
         let _cage_b = TestCage::new(cage_b);
         with_capacity(64, || {
-            let addr_a = reserve_destination(cage_a, 1, 1).expect("cage A reservation");
-            let addr_b = reserve_destination(cage_b, 1, 1).expect("cage B reservation");
+            let addr_a =
+                reserve_destination(cage_a, 1, 1, test_create_mapping).expect("cage A reservation");
+            let addr_b =
+                reserve_destination(cage_b, 1, 1, test_create_mapping).expect("cage B reservation");
             _cage_a.assert_within_reservation(addr_a, 1);
             _cage_b.assert_within_reservation(addr_b, 1);
 
@@ -576,7 +625,7 @@ mod tests {
         let cageid = 112;
         let _cage = TestCage::new(cageid);
         with_capacity(64, || {
-            let addr = reserve_destination(cageid, 8, 1).expect("reservation");
+            let addr = reserve_destination(cageid, 8, 1, test_create_mapping).expect("reservation");
             let cage = get_cage(cageid).expect("test cage still exists");
             let vmmap = cage.vmmap.read();
             let entry = vmmap

@@ -9,7 +9,9 @@ use once_cell::sync::Lazy;
 use std::sync::RwLock;
 use sysdefs::constants::err_const::Errno;
 use sysdefs::constants::lind_platform_const;
-use sysdefs::constants::{PROT_READ, PROT_WRITE}; // Used in `copy_data_between_cages`
+use sysdefs::constants::{
+    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MMAP_SYSCALL, PROT_READ, PROT_WRITE,
+}; // PROT_READ/PROT_WRITE used in `copy_data_between_cages`; the rest in `reserve_destination_buffer`
 use sysdefs::lind_log;
 use typemap::datatype_conversion::sc_convert_uaddr_to_host;
 
@@ -1078,7 +1080,38 @@ pub fn reserve_destination_buffer(
         eprintln!("[3i|reserve_destination_buffer] alignment {alignment} exceeds a u32");
         return 0;
     };
-    match cage::reserve_destination(target_cage, bytes, alignment) {
+    // The arena's one-time backing mapping, on first use, is created the
+    // same way the stack-arena setup in wasmtime::runtime::instance maps a
+    // cage's own memory at instantiation: a real MAP_FIXED anonymous mmap
+    // issued through make_syscall(MMAP_SYSCALL, ...) rather than a raw
+    // libc::mmap call, so it goes through the exact same host path (and
+    // vmmap registration) a guest's own mmap() call would. `cage` cannot
+    // call make_syscall itself (this crate depends on `cage`, not the
+    // other way around), so it is supplied here as a closure.
+    let create_mapping = |cageid: u64, useraddr: u32, length: u32| {
+        // This mmap is expected to reach RawPOSIX, which does not reserve
+        // destination buffers. The arena mutex is held here, so this path
+        // must not reenter reservation for the same destination cage.
+        make_syscall(
+            cageid,
+            MMAP_SYSCALL as u64,
+            0,
+            cageid,
+            useraddr as u64,
+            cageid,
+            length as u64,
+            cageid,
+            (PROT_READ | PROT_WRITE) as u64,
+            cageid,
+            (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as u64,
+            cageid,
+            (0u64).wrapping_sub(1),
+            cageid,
+            0,
+            cageid,
+        )
+    };
+    match cage::reserve_destination(target_cage, bytes, alignment, create_mapping) {
         Ok(addr) => addr as u64,
         Err(reason) => {
             eprintln!("[3i|reserve_destination_buffer] rejected: {reason:?}");
