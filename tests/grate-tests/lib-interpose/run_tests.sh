@@ -177,6 +177,63 @@ fi
 cp "$SCRIPT_DIR/fail-closed/libextentexpr_stub.so" "$LINDFS/lib/libextentexpr_stub.so"
 echo ""
 
+# gate0-callback/liblibrary_call_stub.c: preloaded fallback for the
+# cross-cage function-pointer callback tests below -- same fail-closed-stub
+# role as the others above.
+echo "Building shared fixture: liblibrary_call_stub.so"
+if ! "$LIND_COMPILE" --compile-library "$SCRIPT_DIR/gate0-callback/liblibrary_call_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build gate0-callback/liblibrary_call_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/gate0-callback/liblibrary_call_stub.so" "$LINDFS/lib/liblibrary_call_stub.so"
+echo ""
+
+# destbuf-ptr-callback/liblibrary_call_ptr_stub.c: preloaded fallback for
+# the destination-buffer pointer-bearing callback tests below -- same
+# fail-closed-stub role as the others above.
+echo "Building shared fixture: liblibrary_call_ptr_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/destbuf-ptr-callback/liblibrary_call_ptr_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build destbuf-ptr-callback/liblibrary_call_ptr_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/destbuf-ptr-callback/liblibrary_call_ptr_stub.so" \
+    "$LINDFS/lib/liblibrary_call_ptr_stub.so"
+echo ""
+
+# destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.c: preloaded
+# fallback for the Stage 3 nested/sequential-reservation test below.
+echo "Building shared fixture: liblibrary_call_ptr_multi_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/destbuf-nested-reservations/liblibrary_call_ptr_multi_stub.so" \
+    "$LINDFS/lib/liblibrary_call_ptr_multi_stub.so"
+echo ""
+
+# destbuf-lifecycle/liblifecycle_stub.c: preloaded fallback for the Stage 4
+# lifecycle tests below (both the pointer-bearing and scalar-only imports
+# they exercise).
+echo "Building shared fixture: liblifecycle_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/destbuf-lifecycle/liblifecycle_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build destbuf-lifecycle/liblifecycle_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/destbuf-lifecycle/liblifecycle_stub.so" \
+    "$LINDFS/lib/liblifecycle_stub.so"
+echo ""
+
 # auto-v2wide/v2wide_adapters.c is generated fresh here with
 # tools/marshal-gen/gen_v2_adapter.py from the checked-in
 # auto-v2wide/v2wide.spec.json) -- same "compiled fresh from source each
@@ -235,9 +292,20 @@ compile_src() {
 }
 
 # compile_grate <src.c> [extra clang/source args...]
+#
+# GRATE_NO_FPCAST_EMU=true (reset to the default after use, same convention
+# as GRATE_EXTRA) skips --fpcast-emu: Binaryen's emulation pass rewrites
+# every COMPILE-TIME table entry and call_indirect site to a canonical
+# wrapper shape, which a RUNTIME-installed host Func (see gate0-callback/'s
+# callback proxy) never gets wrapped into -- calling through it then traps
+# with "indirect call type mismatch". Every other grate in this suite wants
+# the emulation; only a grate that installs new table entries at runtime
+# needs to opt out.
 compile_grate() {
     local src="$1"; shift
-    "$LIND_COMPILE" -s --compile-grate --fpcast-emu "$src" -I "$SCRIPT_DIR" "$@" \
+    local fpcast_flag="--fpcast-emu"
+    [[ "${GRATE_NO_FPCAST_EMU:-false}" == "true" ]] && fpcast_flag=""
+    "$LIND_COMPILE" -s --compile-grate ${fpcast_flag} "$src" -I "$SCRIPT_DIR" "$@" \
         > /tmp/lib-interpose-compile.log 2>&1
 }
 
@@ -1895,6 +1963,496 @@ run_test "auto-v2wide-real-exec" \
     -- "[Grate|v2wide-real] toy_wide_marshal handler ran"
 
 DECLARED_TESTS+=("auto-v2wide")
+
+# --------------------------------------------------------------------------
+# gate0-callback: cross-cage function-pointer callback feasibility probe.
+# Cage A passes its own function pointer into the interposed
+# `library_call`; the host (GrateWorker::install_callback_proxies) resolves
+# it against cage A's re-entry frame, installs a host-side proxy into the
+# grate's own table, and the grate's adapter calls through that proxy --
+# which re-enters A's own suspended Store to run A's real callback --
+# before `library_call` returns. See callback_cage.c/callback_grate.c for
+# the exact scenario; the descriptor "1:i:i:0@i@@D@0@same_thread_only" marks
+# parameter 0 as a callback table index (not an ordinary scalar), declares
+# its own one-i32-param/void-result/during_call/non-nullable signature,
+# and the outer i32 result lets a rejected or trapped callback surface as
+# an ordinary return value instead of a wasm trap.
+#
+# Not run through the standard lind_marshal.h-generated adapter path: a
+# function-pointer argument has no representation in that schema.
+# GRATE_NO_FPCAST_EMU is required -- see compile_grate's own doc for why.
+# --growable-table is required because a statically-compiled table
+# otherwise has no room for the proxy (initial == max).
+# --------------------------------------------------------------------------
+GRATE_EXTRA=(-Wl,--export-table -Wl,--growable-table)
+GRATE_NO_FPCAST_EMU=true
+run_test "gate0-callback" \
+    "gate0-callback/callback_cage.c" \
+    "gate0-callback/callback_grate.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage.cwasm" \
+    -- "[gate0-callback-grate] registered 1/1 handlers" \
+       "[Cage|gate0-callback] PASS: callback executed, observed=42" \
+    --
+
+# gate0-callback-cleanup: the same mechanism under repeated use. 20
+# ordinary calls followed by one call whose callback deliberately traps,
+# followed by one more ordinary call, all under a configured slot limit
+# of 1 (LIND_CALLBACK_PROXY_SLOTS=1). If slot reuse across calls were
+# broken -- the second of the 22 calls needing a second, never-reused
+# slot -- it would be rejected as exhausted, surfacing as
+# "FAIL: unexpected rejection on an ordinary call" and a nonzero exit
+# before the trap/recovery lines below ever printed. Reaching the final
+# PASS line proves every one of the 22 calls reused the one slot the
+# limit allows, including the call made right after the trapping one
+# (proving that slot's reclaim left it in a safely reusable state, not a
+# broken one).
+#
+# LIND_GRATE_WORKERS=1 pins this grate to a single worker: the proxy
+# pool is worker-local (each worker owns its own table), so with the
+# default pool of up to MAX_GRATE_WORKERS (32) workers, 22 total calls
+# round-robin across distinct, never-reused workers and would never
+# actually exercise slot reuse at all.
+LIND_GRATE_WORKERS=1 LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate0-callback-cleanup" \
+    "gate0-callback/callback_cage.c" \
+    "gate0-callback/callback_grate.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage.cwasm" "20" \
+    -- "[gate0-callback-grate] registered 1/1 handlers" \
+       "[Cage|gate0-callback] trapping callback correctly rejected" \
+       "[Cage|gate0-callback] PASS: recovered after trap, callback executed, observed=42" \
+    --
+
+# gate0-callback-abimismatch: callback ABI-lowering mismatch. The
+# grate declares the callback as taking one i64 where cage A's real
+# callback actually takes one i32; GrateWorker::install_callback_proxies
+# must reject this once it resolves the real function and compares its
+# actual lowered type against the declared signature, before installing
+# any proxy -- never by calling the wrong-shaped function and observing
+# it misbehave.
+run_test "gate0-callback-abimismatch" \
+    "gate0-callback/callback_cage_expect_reject.c" \
+    "gate0-callback/callback_grate_abimismatch.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_expect_reject.cwasm" \
+    -- "[gate0-callback-grate-abimismatch] registered 1/1 handlers" \
+       "[Cage|gate0-callback-abimismatch] PASS: ABI mismatch rejected, callback never ran" \
+    --
+
+# gate0-callback-null-rejected: non-nullable contract + NULL callback.
+# callback_grate.c declares nullable=0; a NULL function pointer must be
+# rejected before anything else runs, not silently treated as "nothing to
+# proxy."
+run_test "gate0-callback-null-rejected" \
+    "gate0-callback/callback_cage_null_rejected.c" \
+    "gate0-callback/callback_grate.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_null_rejected.cwasm" \
+    -- "[gate0-callback-grate] registered 1/1 handlers" \
+       "[Cage|gate0-callback-null-rejected] PASS: NULL callback rejected (not nullable)" \
+    --
+
+# gate0-callback-null-accepted: nullable contract + NULL callback.
+# callback_grate_nullable.c declares nullable=1; a NULL function pointer
+# must pass through ordinarily -- no proxy installed, no rejection.
+run_test "gate0-callback-null-accepted" \
+    "gate0-callback/callback_cage_null_accepted.c" \
+    "gate0-callback/callback_grate_nullable.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_null_accepted.cwasm" \
+    -- "[gate0-callback-grate-nullable] registered 1/1 handlers" \
+       "[Cage|gate0-callback-null-accepted] PASS: NULL callback accepted (nullable)" \
+    --
+
+# gate0-callback-two-same: two callback-typed parameters of the SAME call
+# supplied the identical function pointer, under a configured slot limit
+# of 1 (LIND_CALLBACK_PROXY_SLOTS=1). If the second parameter didn't
+# reuse the first's already-installed proxy -- i.e. it repeated the
+# resolve/ABI-check/install sequence instead of recognizing the repeated
+# `(raw_index, signature)` pair -- it would need a second, never-reused
+# slot that the limit of 1 doesn't allow, surfacing as a rejected return
+# value and a FAIL line instead of the PASS line below. Reaching PASS
+# additionally proves invoking that one shared proxy through BOTH
+# parameters actually ran the real callback twice, in order, not just
+# once or out of order.
+LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate0-callback-two-same" \
+    "gate0-callback/callback_cage_two_same.c" \
+    "gate0-callback/callback_grate_two.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_two_same.cwasm" \
+    -- "[gate0-callback-grate-two] registered 1/1 handlers" \
+       "[Cage|gate0-callback-two-same] PASS: shared proxy invoked twice, in order" \
+    --
+
+# gate0-callback-two-distinct: two callback-typed parameters of the SAME
+# call supplied genuinely DIFFERENT function pointers, under a configured
+# slot limit of 1 (LIND_CALLBACK_PROXY_SLOTS=1) -- not deduplicable, so
+# the second must be rejected as exhausted rather than silently granted a
+# slot beyond the configured limit. The cage's own PASS line requires
+# exactly that rejection (`ret == LIND_V2_GRATE_ERR`); the first,
+# genuinely allowed, parameter installing successfully is what makes the
+# call reach `library_call_two` at all instead of failing earlier.
+LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate0-callback-two-distinct" \
+    "gate0-callback/callback_cage_two_distinct.c" \
+    "gate0-callback/callback_grate_two.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_two_distinct.cwasm" \
+    -- "[gate0-callback-grate-two] registered 1/1 handlers" \
+       "[Cage|gate0-callback-two-distinct] PASS: second distinct callback rejected (slot limit)" \
+    --
+
+# gate0-callback-scalar-result: a callback declared `(i32) -> i32`, not
+# the `(i32) -> ()` every other fixture in this directory uses. Proves
+# the typed proxy mechanism forwards a real, non-void result back
+# through the proxy -- every other fixture's proxy invocation passes an
+# empty `results` slice and so never exercises that path.
+run_test "gate0-callback-scalar-result" \
+    "gate0-callback/callback_cage_scalar_result.c" \
+    "gate0-callback/callback_grate_scalar_result.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_scalar_result.cwasm" \
+    -- "[gate0-callback-grate-scalar-result] registered 1/1 handlers" \
+       "[Cage|gate0-callback-scalar-result] PASS: callback result forwarded, ret=43" \
+    --
+GRATE_NO_FPCAST_EMU=false
+GRATE_EXTRA=()
+
+# --------------------------------------------------------------------------
+# destbuf-ptr-callback: pointer-bearing cross-cage callbacks, backed by
+# the destination-buffer-allocation primitive (reserve_destination_buffer,
+# cage/src/memory/destination_arena.rs). The main grate adapter
+# (callback_grate_ptr.c) reserves storage inside the SOURCE cage, copies
+# its own local value in, invokes the real callback through it, and
+# copies the result back out -- reusing Gate 0-2's typed-proxy/re-entry
+# mechanism completely unmodified, since a pointer argument lowers to the
+# exact same i32 the existing proxy machinery already forwards. The two
+# copy_in_fails/copy_out_fails adapter variants are deliberately
+# misbehaving siblings that prove a rejected copy is actually checked,
+# not ignored.
+#
+# Same GRATE_NO_FPCAST_EMU/--growable-table requirements as gate0-callback
+# above, and for the same reason: a runtime-installed host Func proxy
+# never gets wrapped into Binaryen's fpcast-emulation shape.
+# --------------------------------------------------------------------------
+GRATE_EXTRA=(-Wl,--export-table -Wl,--growable-table)
+GRATE_NO_FPCAST_EMU=true
+
+# IN + INOUT case: the callback increments the int it receives through
+# the pointer. Requires the grate's own IN value (41) to have reached
+# this cage's real callback, and that callback's write (42) to have been
+# copied back out -- `ran` additionally proves this cage's own instance
+# executed the callback, not a fallback or an extra Store.
+run_test "destbuf-ptr-callback" \
+    "destbuf-ptr-callback/callback_cage_inout_ptr.c" \
+    "destbuf-ptr-callback/callback_grate_ptr.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_inout_ptr.cwasm" \
+    -- "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback] PASS: IN byte seen and INOUT update returned, ret=42" \
+    --
+
+# destbuf-ptr-callback-out: the SAME grate adapter, but this cage's
+# callback writes a value (1337) unrelated to whatever IN byte the grate
+# supplied (41) -- isolating the OUT copy-back path specifically. The
+# grate's own IN value never equals 1337, so this can only pass if the
+# post-call copy genuinely read this cage's memory after the callback ran.
+run_test "destbuf-ptr-callback-out" \
+    "destbuf-ptr-callback/callback_cage_out_ptr.c" \
+    "destbuf-ptr-callback/callback_grate_ptr.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_out_ptr.cwasm" \
+    -- "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-out] PASS: OUT write copied back, ret=1337" \
+    --
+
+# destbuf-ptr-callback-copy-in-fails: a deliberately misbehaving adapter
+# (callback_grate_ptr_copy_in_fails.c) requests an oversized copy-in.
+# copy_data_between_cages must reject it, and the adapter must report
+# that rejection (GRATE_ERR) rather than invoking the callback anyway.
+run_test "destbuf-ptr-callback-copy-in-fails" \
+    "destbuf-ptr-callback/callback_cage_copy_in_fails.c" \
+    "destbuf-ptr-callback/callback_grate_ptr_copy_in_fails.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_copy_in_fails.cwasm" \
+    -- "[gate-destbuf-ptr-callback-copy-in-fails-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-copy-in-fails] PASS: copy-in rejected, callback never ran" \
+    -- \
+    -- "[Cage|destbuf-ptr-callback-copy-in-fails] FAIL: callback invoked despite copy-in failure"
+
+# destbuf-ptr-callback-copy-out-fails: the callback runs normally, but
+# the adapter's copy-out is deliberately oversized. The adapter must
+# report the rejection rather than returning its own stale local_value
+# (41) as if it were the callback's real result.
+run_test "destbuf-ptr-callback-copy-out-fails" \
+    "destbuf-ptr-callback/callback_cage_copy_out_fails.c" \
+    "destbuf-ptr-callback/callback_grate_ptr_copy_out_fails.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/callback_cage_copy_out_fails.cwasm" \
+    -- "[gate-destbuf-ptr-callback-copy-out-fails-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-copy-out-fails] PASS: copy-out rejected instead of returning a stale value" \
+    --
+
+# destbuf-nested-reservations: Stage 3's requirement that multiple
+# requesters reserving in the same destination cage, including a
+# reservation made from inside a still-open callback (a destination
+# reservation nested inside another), never alias each other's bytes.
+#
+# Two SEPARATE requester grates (callback_grate_ptr.c, reused unmodified,
+# and callback_grate_ptr_second.c) each register their own handler against
+# the one destination cage below, both through the exact shared adapter
+# body the destbuf-ptr-callback tests use. Kept as two grate processes
+# rather than one grate registering both handlers so the nested call this
+# test makes dispatches into a second, independent cage rather than
+# re-entering the first requester's own grate instance mid-call (see
+# callback_grate_ptr_second.c's own doc for why that distinction matters).
+# Chained by positional argv exactly the way an ordinary single grate
+# execv's into its cage: the first grate's forked child execv's into the
+# second grate's binary with the destination cage's path still in argv,
+# and the second grate's own fork/execv consumes that the same way.
+run_destbuf_nested_reservations() {
+    # Both grates install a runtime callback proxy table entry -- same
+    # --fpcast-emu/--export-table requirement as the destbuf-ptr-callback
+    # block above, for the same reason (see compile_grate's own doc).
+    GRATE_NO_FPCAST_EMU=true
+    if ! compile_grate "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-nested-reservations" build "COMPILE_STEP_FAILED (first grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    if ! compile_grate "$SCRIPT_DIR/destbuf-nested-reservations/callback_grate_ptr_second.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-nested-reservations" build "COMPILE_STEP_FAILED (second grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    GRATE_NO_FPCAST_EMU=false
+    if ! compile_src "$SCRIPT_DIR/destbuf-nested-reservations/callback_cage_nested.c"; then
+        fail_test "destbuf-nested-reservations" build "COMPILE_STEP_FAILED (cage)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+
+    cp "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.cwasm" "$GRATES_DIR/"
+    cp "$SCRIPT_DIR/destbuf-nested-reservations/callback_grate_ptr_second.cwasm" \
+        "$LINDFS/callback_grate_ptr_second.cwasm"
+    cp "$SCRIPT_DIR/destbuf-nested-reservations/callback_cage_nested.cwasm" \
+        "$LINDFS/callback_cage_nested.cwasm"
+
+    local output exit_code
+    output=$(cd "$LINDFS" && timeout 30 "$LIND_RUN" \
+        --preload "env=/lib/liblibrary_call_ptr_multi_stub.so:interposed" \
+        "grates/callback_grate_ptr.cwasm" \
+        "/callback_grate_ptr_second.cwasm" "/callback_cage_nested.cwasm" 2>&1)
+    exit_code=$?
+
+    rm -f "$GRATES_DIR/callback_grate_ptr.cwasm" \
+        "$LINDFS/callback_grate_ptr_second.cwasm" "$LINDFS/callback_cage_nested.cwasm"
+
+    local expect=(
+        "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers"
+        "[gate-destbuf-nested-reservations-second-grate] registered 1/1 handlers"
+        "[Cage|destbuf-nested-reservations] PASS: sequential and nested reservations stayed disjoint"
+    )
+    local missing=() m line
+    if ! m="$(match_ordered_lines "$output" "${expect[@]}")"; then
+        while IFS= read -r line; do missing+=("$line"); done <<<"$m"
+    fi
+
+    if [[ "$exit_code" -ne 0 || ${#missing[@]} -gt 0 ]]; then
+        if [[ "$exit_code" -ne 0 ]]; then
+            fail_test "destbuf-nested-reservations" "$(category_for "$output" "$exit_code")" "$output"
+        else
+            fail_test "destbuf-nested-reservations" "$(category_for "$output" 0)" \
+                "validation failed:
+$(printf '  - %s\n' "${missing[@]}")
+--- actual output ---
+$output"
+        fi
+    else
+        pass_test "destbuf-nested-reservations"
+    fi
+}
+run_destbuf_nested_reservations
+DECLARED_TESTS+=("destbuf-nested-reservations")
+
+# destbuf-library-dest: Stage 3's requirement to prove this cage's own
+# pre-existing local lind_marshal.h stub arena and the new destination
+# arena stay disjoint. Reuses callback_grate_ptr.c unmodified as the
+# requester; library_dest_cage.c is the destination, and directly
+# exercises the local arena's own primitives (see that file's own doc for
+# why directly, rather than through a full dispatched handler).
+GRATE_EXTRA=(-Wl,--export-table -Wl,--growable-table)
+GRATE_NO_FPCAST_EMU=true
+run_test "destbuf-library-dest" \
+    "destbuf-library-dest/library_dest_cage.c" \
+    "destbuf-ptr-callback/callback_grate_ptr.c" \
+    "env=/lib/liblibrary_call_ptr_stub.so" "yes" \
+    "/library_dest_cage.cwasm" \
+    -- "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-library-dest] PASS: destination arena and local stub arena stayed disjoint" \
+    --
+GRATE_NO_FPCAST_EMU=false
+GRATE_EXTRA=()
+GRATE_NO_FPCAST_EMU=false
+
+# --------------------------------------------------------------------------
+# destbuf-lifecycle: Stage 4's lifecycle acceptance items -- many repeated
+# reservations stay monotonic, a trapping callback doesn't corrupt an
+# earlier successful reservation, a scalar-only callback never touches the
+# arena, and exec leaves the arena in the state section 8 describes (fork's
+# own equivalent is destbuf-lifecycle-fork below, a separate static probe).
+# Chains callback_grate_ptr.c (G1, reused unmodified) and
+# gate0-callback/callback_grate_scalar_result.c (G2, reused unmodified)
+# ahead of one multi-mode destination cage, the same positional-argv
+# chaining destbuf-nested-reservations uses. Compiled once and run once per
+# mode below, since only the trailing mode argument (and, for "scalar"/
+# "exec", the configured arena capacity) differs between runs.
+# --------------------------------------------------------------------------
+run_destbuf_lifecycle() {
+    GRATE_NO_FPCAST_EMU=true
+    if ! compile_grate "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-lifecycle" build "COMPILE_STEP_FAILED (first grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    if ! compile_grate "$SCRIPT_DIR/gate0-callback/callback_grate_scalar_result.c" \
+            -Wl,--export-table -Wl,--growable-table; then
+        GRATE_NO_FPCAST_EMU=false
+        fail_test "destbuf-lifecycle" build "COMPILE_STEP_FAILED (second grate)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    GRATE_NO_FPCAST_EMU=false
+    if ! compile_src "$SCRIPT_DIR/destbuf-lifecycle/lifecycle_cage.c"; then
+        fail_test "destbuf-lifecycle" build "COMPILE_STEP_FAILED (cage)
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+
+    cp "$SCRIPT_DIR/destbuf-ptr-callback/callback_grate_ptr.cwasm" "$GRATES_DIR/"
+    cp "$SCRIPT_DIR/gate0-callback/callback_grate_scalar_result.cwasm" \
+        "$LINDFS/callback_grate_scalar_result.cwasm"
+    cp "$SCRIPT_DIR/destbuf-lifecycle/lifecycle_cage.cwasm" "$LINDFS/lifecycle_cage.cwasm"
+
+    # mode:capacity_env (capacity_env empty -> default capacity):test_name
+    local mode_desc
+    for mode_desc in \
+        "repeated:20:destbuf-lifecycle-repeated" \
+        "scalar:4:destbuf-lifecycle-scalar" \
+        "trap:12:destbuf-lifecycle-trap" \
+        "exec:8:destbuf-lifecycle-exec"
+    do
+        local mode="${mode_desc%%:*}" rest="${mode_desc#*:}"
+        local capacity="${rest%%:*}" name="${rest#*:}"
+
+        local output exit_code
+        output=$(cd "$LINDFS" && \
+            LIND_DESTINATION_ARENA_CAPACITY="$capacity" \
+            timeout 30 "$LIND_RUN" \
+            --preload "env=/lib/liblifecycle_stub.so:interposed" \
+            "grates/callback_grate_ptr.cwasm" \
+            "/callback_grate_scalar_result.cwasm" "/lifecycle_cage.cwasm" "$mode" 2>&1)
+        exit_code=$?
+
+        local expect=(
+            "[gate-destbuf-ptr-callback-grate] registered 1/1 handlers"
+            "[gate0-callback-grate-scalar-result] registered 1/1 handlers"
+        )
+        case "$mode" in
+            exec)
+                expect+=(
+                    "[Cage|destbuf-lifecycle] about to exec self"
+                    "[Cage|destbuf-lifecycle] PASS: exec"
+                )
+                ;;
+            *)
+                expect+=("[Cage|destbuf-lifecycle] PASS: $mode")
+                ;;
+        esac
+
+        local missing=() m line
+        if ! m="$(match_ordered_lines "$output" "${expect[@]}")"; then
+            while IFS= read -r line; do missing+=("$line"); done <<<"$m"
+        fi
+
+        if [[ "$exit_code" -ne 0 || ${#missing[@]} -gt 0 ]]; then
+            if [[ "$exit_code" -ne 0 ]]; then
+                fail_test "$name" "$(category_for "$output" "$exit_code")" "$output"
+            else
+                fail_test "$name" "$(category_for "$output" 0)" \
+                    "validation failed:
+$(printf '  - %s\n' "${missing[@]}")
+--- actual output ---
+$output"
+            fi
+        else
+            pass_test "$name"
+        fi
+        DECLARED_TESTS+=("$name")
+    done
+
+    rm -f "$GRATES_DIR/callback_grate_ptr.cwasm" \
+        "$LINDFS/callback_grate_scalar_result.cwasm" "$LINDFS/lifecycle_cage.cwasm"
+}
+run_destbuf_lifecycle
+GRATE_EXTRA=()
+
+# --------------------------------------------------------------------------
+# destbuf-lifecycle-fork: a dedicated, plain STATIC application (no grate
+# chain, no callback transport) -- see fork_probe.c's own doc for why: it
+# calls reserve_destination_buffer directly, self-targeting its own cage
+# id, which (like register_lib_handler) only resolves in a static build,
+# and needs no callback-proxy table at all, sidestepping a freshly-forked
+# child cage's separate, pre-existing lack of one. Proves the fix itself --
+# cursor and capacity inherited, not just bytes -- not only inherited
+# bytes.
+# --------------------------------------------------------------------------
+run_destbuf_lifecycle_fork_probe() {
+    if ! "$LIND_COMPILE" -s "$SCRIPT_DIR/destbuf-lifecycle/fork_probe.c" \
+            > /tmp/lib-interpose-compile.log 2>&1; then
+        fail_test "destbuf-lifecycle-fork" build "COMPILE_STEP_FAILED
+$(cat /tmp/lib-interpose-compile.log)"
+        return
+    fi
+    cp "$SCRIPT_DIR/destbuf-lifecycle/fork_probe.cwasm" "$LINDFS/fork_probe.cwasm"
+
+    local output exit_code
+    output=$(cd "$LINDFS" && \
+        LIND_DESTINATION_ARENA_CAPACITY=12 \
+        timeout 30 "$LIND_RUN" "fork_probe.cwasm" 2>&1)
+    exit_code=$?
+
+    local expect=(
+        "[Cage|destbuf-lifecycle-fork-probe] PASS: child"
+        "[Cage|destbuf-lifecycle-fork-probe] PASS: fork"
+    )
+    local missing=() m line
+    if ! m="$(match_ordered_lines "$output" "${expect[@]}")"; then
+        while IFS= read -r line; do missing+=("$line"); done <<<"$m"
+    fi
+
+    if [[ "$exit_code" -ne 0 || ${#missing[@]} -gt 0 ]]; then
+        if [[ "$exit_code" -ne 0 ]]; then
+            fail_test "destbuf-lifecycle-fork" "$(category_for "$output" "$exit_code")" "$output"
+        else
+            fail_test "destbuf-lifecycle-fork" "$(category_for "$output" 0)" \
+                "validation failed:
+$(printf '  - %s\n' "${missing[@]}")
+--- actual output ---
+$output"
+        fi
+    else
+        pass_test "destbuf-lifecycle-fork"
+    fi
+    DECLARED_TESTS+=("destbuf-lifecycle-fork")
+    rm -f "$LINDFS/fork_probe.cwasm"
+}
+run_destbuf_lifecycle_fork_probe
 
 # --------------------------------------------------------------------------
 # Completeness check: every directory with a *_grate.c must be declared
