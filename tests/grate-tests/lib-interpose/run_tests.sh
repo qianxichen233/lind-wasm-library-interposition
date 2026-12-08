@@ -2114,6 +2114,17 @@ run_test "gate0-callback-scalar-result" \
     -- "[gate0-callback-grate-scalar-result] registered 1/1 handlers" \
        "[Cage|gate0-callback-scalar-result] PASS: callback result forwarded, ret=43" \
     --
+
+# A callback's second call into its active grate must reject without deadlocking;
+# a subsequent ordinary call must still succeed.
+run_test "gate0-callback-recursive" \
+    "gate0-callback/callback_cage_recursive.c" \
+    "gate0-callback/callback_grate.c" \
+    "env=/lib/liblibrary_call_stub.so" "yes" \
+    "/callback_cage_recursive.cwasm" \
+    -- "[gate0-callback-grate] registered 1/1 handlers" \
+       "[Cage|gate0-callback-recursive] PASS: recursive call into the same grate rejected, grate still usable" \
+    --
 GRATE_NO_FPCAST_EMU=false
 GRATE_EXTRA=()
 
