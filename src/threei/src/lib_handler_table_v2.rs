@@ -16,21 +16,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::lib_call_v2::{V2Signature, V2ValueType};
 
-/// One parameter of a callback's OWN signature -- never the host
-/// function's. `Pointer` is representable so this schema does not change
-/// shape once pointer-bearing callback marshalling exists, but a
-/// registration containing one is rejected today (see `CallbackSignature`'s
-/// own doc): nothing resolves a callback parameter's pointer extent yet.
+/// A parameter of the callback's signature. Pointers lower to Wasm i32;
+/// generated guest trampolines marshal their contents before invoking the proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallbackParamKind {
     Scalar(V2ValueType),
     Pointer,
 }
 
-/// A callback's own return value. `FunctionPointer` (a callback that
-/// itself returns a callback) is representable for the same forward-
-/// compatibility reason as `CallbackParamKind::Pointer`, and is equally
-/// rejected today.
+/// A callback's return value. Function-pointer results are rejected at registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallbackRetKind {
     Void,
@@ -646,22 +640,11 @@ fn parse_v2_signature_desc(s: &str) -> Option<(u32, V2Signature, Vec<CallbackArg
     Some((version, V2Signature { params, results }, callback_params))
 }
 
-/// A callback spec can parse into a structurally valid `CallbackSignature`
-/// describing a shape nothing in this runtime actually implements yet:
-/// a pointer-bearing callback parameter (callback argument marshalling is
-/// scalar-only), a callback returning a function pointer, or a retained
-/// (outlives the call that installed it) lifetime. Returns the rejection
-/// message for the first such shape found, or `None` if every entry is
-/// fully supported today -- checked explicitly, rather than silently
-/// accepted and mishandled later.
+/// Reject unsupported callback results and lifetimes before installation.
+/// Pointer parameters use the i32 ABI; generated guest trampolines own their
+/// extent evaluation, destination allocation and cross-cage copies.
 fn reject_unsupported_callback_shape(callback_params: &[CallbackArgContract]) -> Option<String> {
     for c in callback_params {
-        if c.signature.params.contains(&CallbackParamKind::Pointer) {
-            return Some(format!(
-                "arg{}: pointer-bearing callback parameters are not yet supported",
-                c.arg_index
-            ));
-        }
         if c.signature.ret == CallbackRetKind::FunctionPointer {
             return Some(format!(
                 "arg{}: a callback returning a function pointer is not yet supported",
@@ -951,11 +934,10 @@ mod reject_unsupported_callback_shape_tests {
     }
 
     #[test]
-    fn pointer_param_is_rejected() {
+    fn pointer_param_is_accepted() {
         let mut sig = supported_signature();
         sig.params.push(CallbackParamKind::Pointer);
-        let reason = reject_unsupported_callback_shape(&[contract(sig)]).unwrap();
-        assert!(reason.contains("pointer-bearing callback parameters"));
+        assert!(reject_unsupported_callback_shape(&[contract(sig)]).is_none());
     }
 
     #[test]

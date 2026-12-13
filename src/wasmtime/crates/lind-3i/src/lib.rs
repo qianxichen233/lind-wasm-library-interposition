@@ -856,15 +856,9 @@ fn val_type_to_v2_value_type(ty: &ValType) -> Option<threei::V2ValueType> {
     }
 }
 
-/// The declared, lowered `V2ValueType` shape of one callback signature:
-/// its own parameter list and (zero- or one-element) result list, in the
-/// same vocabulary a real resolved function's type is compared against
-/// (`val_type_to_v2_value_type`) -- so "declared shape" and "real shape"
-/// are always compared at the SAME level, never `ValType` (no
-/// `PartialEq`) against `CallbackParamKind`/`CallbackRetKind` directly.
-/// `Pointer`/`FunctionPointer` never reach here: `register_lib_handler_v2`
-/// rejects a callback signature containing either at registration time,
-/// before any `V2Registration` carrying one could exist.
+/// Lower a callback contract for comparison with the resolved function's ABI.
+/// Pointers use i32; generated guest trampolines handle their marshalling.
+/// Function-pointer results are rejected at registration.
 fn callback_signature_v2_values(
     sig: &threei::CallbackSignature,
 ) -> (Vec<threei::V2ValueType>, Vec<threei::V2ValueType>) {
@@ -873,9 +867,7 @@ fn callback_signature_v2_values(
         .iter()
         .map(|p| match p {
             threei::CallbackParamKind::Scalar(v) => *v,
-            threei::CallbackParamKind::Pointer => {
-                unreachable!("pointer-bearing callback parameters are rejected at registration")
-            }
+            threei::CallbackParamKind::Pointer => threei::V2ValueType::I32,
         })
         .collect();
     let results = match sig.ret {

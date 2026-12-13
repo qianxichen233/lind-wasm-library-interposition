@@ -2310,6 +2310,76 @@ GRATE_EXTRA=()
 GRATE_NO_FPCAST_EMU=false
 
 # --------------------------------------------------------------------------
+# Generate reverse marshalling for a counted IN buffer and an INOUT integer.
+# The linked library verifies copy-back; other cases cover NULL and exhaustion.
+echo "Generating destbuf-ptr-callback-generated/xerbla_like_v2_grate.c from xerbla_like.callback.json"
+if ! python3 "$REPO_ROOT/tools/marshal-gen/gen_callback_adapter.py" \
+        "$SCRIPT_DIR/destbuf-ptr-callback-generated/xerbla_like.callback.json" \
+        --lib-name xerbla_like \
+        --out "$SCRIPT_DIR/destbuf-ptr-callback-generated/xerbla_like_v2_grate.c" \
+        > /tmp/lib-interpose-gen-xerbla-like.log 2>&1; then
+    echo "FATAL: gen_callback_adapter.py failed to generate xerbla_like_v2_grate.c:" >&2
+    cat /tmp/lib-interpose-gen-xerbla-like.log >&2
+    exit 1
+fi
+if ! grep -q '__lind_v2_adapter_library_call_xerbla_like' \
+        "$SCRIPT_DIR/destbuf-ptr-callback-generated/xerbla_like_v2_grate.c"; then
+    echo "FATAL: generated xerbla_like grate is missing its adapter export" >&2
+    exit 1
+fi
+if ! grep -q 'register_lib_handler_v2' \
+        "$SCRIPT_DIR/destbuf-ptr-callback-generated/xerbla_like_v2_grate.c"; then
+    echo "FATAL: generated xerbla_like grate does not register through register_lib_handler_v2" >&2
+    exit 1
+fi
+echo ""
+
+echo "Building shared fixture: liblibrary_call_xerbla_like_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/destbuf-ptr-callback-generated/liblibrary_call_xerbla_like_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build destbuf-ptr-callback-generated/liblibrary_call_xerbla_like_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/destbuf-ptr-callback-generated/liblibrary_call_xerbla_like_stub.so" \
+    "$LINDFS/lib/liblibrary_call_xerbla_like_stub.so"
+echo ""
+
+GRATE_EXTRA=("$SCRIPT_DIR/destbuf-ptr-callback-generated/xerbla_like_real_impl.c" \
+    -Wl,--export-table -Wl,--growable-table)
+GRATE_NO_FPCAST_EMU=true
+run_test "destbuf-ptr-callback-generated" \
+    "destbuf-ptr-callback-generated/xerbla_like_cage.c" \
+    "destbuf-ptr-callback-generated/xerbla_like_v2_grate.c" \
+    "env=/lib/liblibrary_call_xerbla_like_stub.so" "yes" \
+    "/xerbla_like_cage.cwasm" \
+    -- "[xerbla_like-cb-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-generated] PASS: counted IN buffer, INOUT scalar pointee, disjoint reservations, and outer argument forwarding all verified" \
+    --
+
+run_test "destbuf-ptr-callback-generated-null" \
+    "destbuf-ptr-callback-generated/xerbla_like_cage_null.c" \
+    "destbuf-ptr-callback-generated/xerbla_like_v2_grate.c" \
+    "env=/lib/liblibrary_call_xerbla_like_stub.so" "yes" \
+    "/xerbla_like_cage_null.cwasm" \
+    -- "[xerbla_like-cb-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-generated] PASS: NULL callback accepted (nullable)" \
+    --
+
+# Eight bytes cannot hold the first 17-byte reservation; the callback must not run.
+LIND_DESTINATION_ARENA_CAPACITY=8 run_test "destbuf-ptr-callback-generated-alloc-fail" \
+    "destbuf-ptr-callback-generated/xerbla_like_cage_alloc_fail.c" \
+    "destbuf-ptr-callback-generated/xerbla_like_v2_grate.c" \
+    "env=/lib/liblibrary_call_xerbla_like_stub.so" "yes" \
+    "/xerbla_like_cage_alloc_fail.cwasm" \
+    -- "[xerbla_like-cb-grate] registered 1/1 handlers" \
+       "[Cage|destbuf-ptr-callback-generated] PASS: allocation failure rejected cleanly, ret=-536805379" \
+    --
+GRATE_NO_FPCAST_EMU=false
+GRATE_EXTRA=()
+
+# --------------------------------------------------------------------------
 # destbuf-lifecycle: Stage 4's lifecycle acceptance items -- many repeated
 # reservations stay monotonic, a trapping callback doesn't corrupt an
 # earlier successful reservation, a scalar-only callback never touches the
