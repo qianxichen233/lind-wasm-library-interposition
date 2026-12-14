@@ -1488,7 +1488,11 @@ impl<T> Linker<T> {
                                     };
 
                                     seed_grate_errno_from_caller(&mut caller);
-                                    let outcome = if has_callback_params {
+                                    // Retained callbacks may run during a later call
+                                    // whose own arguments contain no callback.
+                                    let needs_active_frame = has_callback_params
+                                        || crate::is_retained_callback_source(cid);
+                                    let outcome = if needs_active_frame {
                                         match crate::get_cage_table(cid) {
                                             Some(table) => {
                                                 // Pushed immediately before, popped

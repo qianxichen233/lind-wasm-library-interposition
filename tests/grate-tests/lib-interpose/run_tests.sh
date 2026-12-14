@@ -190,6 +190,32 @@ fi
 cp "$SCRIPT_DIR/gate0-callback/liblibrary_call_stub.so" "$LINDFS/lib/liblibrary_call_stub.so"
 echo ""
 
+# Dynamic symbols for the retained-callback fixtures.
+echo "Building shared fixture: liblibrary_call_retained_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/gate5-retained-callback/liblibrary_call_retained_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build gate5-retained-callback/liblibrary_call_retained_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/gate5-retained-callback/liblibrary_call_retained_stub.so" \
+    "$LINDFS/lib/liblibrary_call_retained_stub.so"
+echo ""
+
+# Dynamic symbols for retained installation and rollback regressions.
+echo "Building shared fixture: liblibrary_call_review_stub.so"
+if ! "$LIND_COMPILE" --compile-library \
+        "$SCRIPT_DIR/gate5-retained-callback-review/liblibrary_call_review_stub.c" \
+        > /tmp/lib-interpose-compile.log 2>&1; then
+    echo "FATAL: failed to build gate5-retained-callback-review/liblibrary_call_review_stub.c:"
+    cat /tmp/lib-interpose-compile.log
+    exit 2
+fi
+cp "$SCRIPT_DIR/gate5-retained-callback-review/liblibrary_call_review_stub.so" \
+    "$LINDFS/lib/liblibrary_call_review_stub.so"
+echo ""
+
 # destbuf-ptr-callback/liblibrary_call_ptr_stub.c: preloaded fallback for
 # the destination-buffer pointer-bearing callback tests below -- same
 # fail-closed-stub role as the others above.
@@ -2125,6 +2151,58 @@ run_test "gate0-callback-recursive" \
     -- "[gate0-callback-grate] registered 1/1 handlers" \
        "[Cage|gate0-callback-recursive] PASS: recursive call into the same grate rejected, grate still usable" \
     --
+
+# Verify cross-call retention, replacement, missing-source rejection and NULL reset.
+# One slot proves reuse; one worker keeps Store-bound proxy indices coherent.
+LIND_GRATE_WORKERS=1 LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate5-retained-callback" \
+    "gate5-retained-callback/retained_cage.c" \
+    "gate5-retained-callback/retained_grate.c" \
+    "env=/lib/liblibrary_call_retained_stub.so" "yes" \
+    "/retained_cage.cwasm" \
+    -- "[gate5-retained-callback-grate] registered 2/2 handlers" \
+       "[Cage|gate5-retained-callback] replacement rebinds in place, observed=1099" \
+       "[Cage|gate5-retained-callback] PASS: child: no-active-frame invocation rejected cleanly" \
+       "[Cage|gate5-retained-callback] PASS: retained install, replacement, no-active-frame rejection, and NULL reset all verified" \
+    --
+
+# Exercise rollback, mixed lifetimes and independent retained endpoints.
+LIND_GRATE_WORKERS=1 LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate5-retained-callback-review-rollback" \
+    "gate5-retained-callback-review/retained_review_cage_rollback.c" \
+    "gate5-retained-callback-review/retained_review_grate.c" \
+    "env=/lib/liblibrary_call_review_stub.so" "yes" \
+    "/retained_review_cage_rollback.cwasm" \
+    -- "[gate5-retained-callback-review-grate] registered 7/7 handlers" \
+       "[Cage|gate5-retained-callback-review-rollback] PASS: an earlier argument's successful rebind was rolled back when a later argument in the same call failed" \
+    --
+
+LIND_GRATE_WORKERS=1 LIND_CALLBACK_PROXY_SLOTS=2 run_test "gate5-retained-callback-review-mixed" \
+    "gate5-retained-callback-review/retained_review_cage_mixed.c" \
+    "gate5-retained-callback-review/retained_review_grate.c" \
+    "env=/lib/liblibrary_call_review_stub.so" "yes" \
+    "/retained_review_cage_mixed.cwasm" \
+    -- "[gate5-retained-callback-review-grate] registered 7/7 handlers" \
+       "[Cage|gate5-retained-callback-review-mixed] PASS: the retained argument survived past the call even though the same raw pointer was also passed as a during_call argument in that call" \
+    --
+
+LIND_GRATE_WORKERS=1 LIND_CALLBACK_PROXY_SLOTS=2 run_test "gate5-retained-callback-review-independent" \
+    "gate5-retained-callback-review/retained_review_cage_independent.c" \
+    "gate5-retained-callback-review/retained_review_grate.c" \
+    "env=/lib/liblibrary_call_review_stub.so" "yes" \
+    "/retained_review_cage_independent.cwasm" \
+    -- "[gate5-retained-callback-review-grate] registered 7/7 handlers" \
+       "[Cage|gate5-retained-callback-review-independent] PASS: two retained handlers registered through the same function at different ids remained independently invocable" \
+    --
+
+LIND_GRATE_WORKERS=1 LIND_CALLBACK_PROXY_SLOTS=1 run_test "gate5-retained-callback-review-stale-manifest" \
+    "gate5-retained-callback-review/retained_review_cage_stale_manifest.c" \
+    "gate5-retained-callback-review/retained_review_grate.c" \
+    "env=/lib/liblibrary_call_review_stub.so" "yes" \
+    "/retained_review_cage_stale_manifest.cwasm" \
+    -- "[gate5-retained-callback-review-grate] registered 7/7 handlers" \
+       "[Cage|gate5-retained-callback-review-stale-manifest] PASS: a rebind that succeeded before adapter resolution rejected the call was rolled back" \
+    --
+DECLARED_TESTS+=("gate5-retained-callback-review")
+
 GRATE_NO_FPCAST_EMU=false
 GRATE_EXTRA=()
 

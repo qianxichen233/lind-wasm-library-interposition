@@ -89,7 +89,8 @@ pub use bug::WasmtimeBug;
 #[cfg(feature = "component-model-async")]
 pub(crate) use bug::bail_bug;
 pub use callback_reentry::{
-    ActiveFrameGuard, get_cage_table, register_cage_table, with_active_frame,
+    ActiveFrameGuard, get_cage_table, is_retained_callback_source, mark_retained_callback_source,
+    register_cage_table, with_active_frame,
 };
 pub use code_memory::CodeMemory;
 #[cfg(feature = "debug")]

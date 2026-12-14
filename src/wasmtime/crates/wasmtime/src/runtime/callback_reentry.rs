@@ -32,23 +32,17 @@
 //! reference, so it panics rather than silently leaving a stale frame
 //! reachable.
 //!
-//! This module does not track instance generations (exec()/teardown
-//! replacing what a `cageid` names). A callback is only ever resolved
-//! while its source cage is synchronously suspended partway through the
-//! very call that supplied it -- that cage cannot be exec()'d or torn
-//! down and recreated by some other path while blocked on its own
-//! outgoing call, so nothing can make a frame stale for as long as it is
-//! reachable here. A lifecycle that can actually outlive the call that
-//! installed it (a *retained* callback, not yet supported -- see
-//! `threei::CallbackLifetime`) will need its own cheap revocation
-//! mechanism when it exists, not a check added speculatively here first.
+//! Frames protect a Store borrow only for one synchronous dispatch. Retained
+//! callbacks can reuse a binding on later calls while the source image remains
+//! unchanged. This module does not track image generations or revoke captured
+//! Funcs on exec/exit, so retained bindings must not span source-image replacement.
 
 use crate::prelude::*;
 use crate::{StoreContextMut, StoreInner, Table};
 use core::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Per-cage registry of the cage's own shared indirect-function table.
@@ -63,11 +57,9 @@ use std::sync::{Mutex, OnceLock};
 /// so `with_active_frame`'s caller doesn't need to guess which instance (if
 /// any) happens to re-export it.
 ///
-/// Populated only by the initial cage-boot path (`execute_with_lind`/
-/// `execute_wasmtime`) today, not by fork/exec/thread re-attachment: a
-/// callback whose calling cage was created by one of those paths has no
-/// registered table and so rejects cleanly (`get_cage_table` returns
-/// `None`) rather than resolving a stale or missing one.
+/// Cage boot, including exec, records the active table. Fork/thread attachment
+/// does not register a table here; missing entries cause callback installation
+/// to reject. This registry does not validate retained target generations.
 static CAGE_TABLES: OnceLock<Mutex<HashMap<u64, Table>>> = OnceLock::new();
 
 fn cage_tables() -> &'static Mutex<HashMap<u64, Table>> {
@@ -82,6 +74,35 @@ pub fn register_cage_table(cageid: u64, table: Table) {
 /// Looks up the indirect-function table previously recorded for `cageid`.
 pub fn get_cage_table(cageid: u64) -> Option<Table> {
     cage_tables().lock().unwrap().get(&cageid).copied()
+}
+
+/// Sources that need reentry frames on later V2 calls without callback arguments.
+/// Membership persists after NULL reset and image replacement; it is not revocation.
+static RETAINED_CALLBACK_SOURCES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn retained_callback_sources() -> &'static Mutex<HashSet<u64>> {
+    RETAINED_CALLBACK_SOURCES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Skip the registry mutex until the first retained registration process-wide.
+/// Never reset: later calls must keep checking for retained endpoints.
+static ANY_RETAINED_CALLBACK_SOURCE: AtomicBool = AtomicBool::new(false);
+
+/// Mark a source as requiring frames for subsequent interposed calls.
+pub fn mark_retained_callback_source(cageid: u64) {
+    retained_callback_sources().lock().unwrap().insert(cageid);
+    ANY_RETAINED_CALLBACK_SOURCE.store(true, Ordering::Relaxed);
+}
+
+/// Check source eligibility, avoiding the mutex while retained callbacks are unused.
+pub fn is_retained_callback_source(cageid: u64) -> bool {
+    if !ANY_RETAINED_CALLBACK_SOURCE.load(Ordering::Relaxed) {
+        return false;
+    }
+    retained_callback_sources()
+        .lock()
+        .unwrap()
+        .contains(&cageid)
 }
 
 struct Frame<T: 'static> {

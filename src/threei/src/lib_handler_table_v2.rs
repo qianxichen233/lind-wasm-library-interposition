@@ -32,12 +32,10 @@ pub enum CallbackRetKind {
     FunctionPointer,
 }
 
-/// How long a callback endpoint may be invoked after the call that
-/// supplied it returns. `DuringCall` is the only lifetime the dispatcher
-/// currently enforces (a proxy is installed, used, and reclaimed within
-/// one outer call -- see `GrateWorker::install_callback_proxies`);
-/// `Retained` is representable, and rejected as unsupported today, until
-/// a lifecycle-managed proxy registration exists.
+/// Callback lifetime: DuringCall slots are released after the outer call;
+/// Retained slots remain bound across calls. Singleton policy controls replacement.
+/// Retained callbacks require one worker and an unchanged source image;
+/// bindings are not revoked on exec or exit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallbackLifetime {
     DuringCall,
@@ -64,6 +62,10 @@ pub struct CallbackSignature {
     pub lifetime: CallbackLifetime,
     pub nullable: bool,
     pub reentry_policy: ReentryPolicy,
+    /// For Retained callbacks, rebind one slot per (adapter export, argument).
+    /// False by default: each registration retains an independent endpoint.
+    /// A singleton replacement or NULL reset changes existing proxy references.
+    pub singleton: bool,
 }
 
 /// Which invocation-thread/re-entry policy a callback requires. A closed
@@ -518,30 +520,19 @@ fn parse_callback_ret_str(s: &str) -> Option<CallbackRetKind> {
     }
 }
 
-/// Parses one `@`-separated callback-argument spec:
-/// `"<arg_index>@<params>@<ret>@<lifetime>@<nullable>@<reentry_policy>"`,
-/// e.g. `"0@i@@D@0@same_thread_only"` -- parameter 0 is a callback taking
-/// one I32 and returning void, `during_call`-scoped, non-nullable, with
-/// reentry policy "same_thread_only". `lifetime` is `D` (`during_call`) or
-/// `R` (`retained`); `nullable` is `0` or `1`; `reentry_policy` is one of
-/// `ReentryPolicy`'s closed vocabulary (just "same_thread_only" today) --
-/// an unrecognized policy name is malformed input, not a value recorded
-/// verbatim and left for something else to (maybe) interpret later.
-///
-/// Successfully parsing a spec is NOT the same as accepting it: a `p`
-/// (pointer) parameter, a `p` (function-pointer) return, or
-/// `lifetime=="R"` all parse into a structurally valid `CallbackSignature`
-/// -- the schema can represent them -- but `register_lib_handler_v2`
-/// rejects all three explicitly as not yet supported, rather than this
-/// parser pretending they don't exist or silently dropping them.
+/// Parse `<arg>@<params>@<ret>@<lifetime>@<nullable>@<policy>[@<singleton>]`.
+/// Lifetime is D or R; nullable and singleton are 0 or 1. Singleton defaults
+/// to false and applies only to retained callbacks. Policy is same_thread_only.
+/// The parser represents function-pointer results; registration rejects them.
 fn parse_callback_spec(spec: &str) -> Option<(u32, CallbackSignature)> {
-    let mut parts = spec.splitn(6, '@');
+    let mut parts = spec.splitn(7, '@');
     let arg_index: u32 = parts.next()?.parse().ok()?;
     let params_str = parts.next()?;
     let ret_str = parts.next()?;
     let lifetime_str = parts.next()?;
     let nullable_str = parts.next()?;
     let reentry_policy = parts.next()?;
+    let singleton_str = parts.next();
 
     let params = params_str
         .chars()
@@ -559,6 +550,11 @@ fn parse_callback_spec(spec: &str) -> Option<(u32, CallbackSignature)> {
         _ => return None,
     };
     let reentry_policy = ReentryPolicy::parse(reentry_policy)?;
+    let singleton = match singleton_str {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(_) => return None,
+    };
 
     Some((
         arg_index,
@@ -567,6 +563,7 @@ fn parse_callback_spec(spec: &str) -> Option<(u32, CallbackSignature)> {
             ret,
             lifetime,
             nullable,
+            singleton,
             reentry_policy,
         },
     ))
@@ -640,20 +637,13 @@ fn parse_v2_signature_desc(s: &str) -> Option<(u32, V2Signature, Vec<CallbackArg
     Some((version, V2Signature { params, results }, callback_params))
 }
 
-/// Reject unsupported callback results and lifetimes before installation.
-/// Pointer parameters use the i32 ABI; generated guest trampolines own their
-/// extent evaluation, destination allocation and cross-cage copies.
+/// Reject unsupported callback results. Guest trampolines marshal pointer data;
+/// the worker manages callback slots and lifetimes.
 fn reject_unsupported_callback_shape(callback_params: &[CallbackArgContract]) -> Option<String> {
     for c in callback_params {
         if c.signature.ret == CallbackRetKind::FunctionPointer {
             return Some(format!(
                 "arg{}: a callback returning a function pointer is not yet supported",
-                c.arg_index
-            ));
-        }
-        if c.signature.lifetime == CallbackLifetime::Retained {
-            return Some(format!(
-                "arg{}: retained callback lifetime is not yet supported (during_call only)",
                 c.arg_index
             ));
         }
@@ -808,11 +798,28 @@ mod signature_desc_tests {
     }
 
     #[test]
-    fn round_trip_retained_lifetime_parses_even_though_rejected_later() {
-        // Parsing and accepting are different checks -- see
-        // reject_unsupported_callback_shape_tests below for the rejection.
+    fn round_trip_retained_lifetime_parses_and_is_accepted() {
         let (_, _, cbs) = parse_v2_signature_desc("1:i::0@i@@R@0@same_thread_only").unwrap();
         assert_eq!(cbs[0].signature.lifetime, CallbackLifetime::Retained);
+    }
+
+    #[test]
+    fn singleton_defaults_to_false_when_segment_is_absent() {
+        let (_, _, cbs) = parse_v2_signature_desc("1:i::0@i@@R@0@same_thread_only").unwrap();
+        assert!(!cbs[0].signature.singleton);
+    }
+
+    #[test]
+    fn singleton_explicit_false_and_true_both_parse() {
+        let (_, _, cbs) = parse_v2_signature_desc("1:i::0@i@@R@0@same_thread_only@0").unwrap();
+        assert!(!cbs[0].signature.singleton);
+        let (_, _, cbs) = parse_v2_signature_desc("1:i::0@i@@R@0@same_thread_only@1").unwrap();
+        assert!(cbs[0].signature.singleton);
+    }
+
+    #[test]
+    fn bad_singleton_char_is_rejected() {
+        assert!(parse_v2_signature_desc("1:i::0@i@@R@0@same_thread_only@2").is_none());
     }
 
     #[test]
@@ -925,6 +932,7 @@ mod reject_unsupported_callback_shape_tests {
             lifetime: CallbackLifetime::DuringCall,
             nullable: false,
             reentry_policy: ReentryPolicy::SameThreadOnly,
+            singleton: false,
         }
     }
 
@@ -949,10 +957,9 @@ mod reject_unsupported_callback_shape_tests {
     }
 
     #[test]
-    fn retained_lifetime_is_rejected() {
+    fn retained_lifetime_is_accepted() {
         let mut sig = supported_signature();
         sig.lifetime = CallbackLifetime::Retained;
-        let reason = reject_unsupported_callback_shape(&[contract(sig)]).unwrap();
-        assert!(reason.contains("retained"));
+        assert!(reject_unsupported_callback_shape(&[contract(sig)]).is_none());
     }
 }
