@@ -78,11 +78,14 @@ use std::env;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use sysdefs::constants::lind_platform_const;
 use sysdefs::constants::lind_platform_const::*;
 use wasmtime::error::Context as WasmtimeContext;
-use wasmtime::{Engine, Extern, Global, Instance, Linker, Module, Store, TypedFunc, Val};
+use wasmtime::{
+    Caller, Engine, Extern, Func, FuncType, Global, Instance, Linker, Module, Ref, Store, Table,
+    TypedFunc, Val, ValType,
+};
 
 type PassFptrTyped = TypedFunc<
     (
@@ -108,6 +111,32 @@ type WorkerId = u64;
 
 const DEFAULT_GRATE_WORKERS: usize = MAX_GRATE_WORKERS;
 const GRATE_WORKERS_ENV: &str = "LIND_GRATE_WORKERS";
+
+/// Hard ceiling on how many DISTINCT callback-proxy table slots one
+/// worker will ever allocate (grow, not reuse) across its lifetime. The
+/// free list already bounds growth across SEPARATE calls -- this bounds
+/// it within the simultaneous, distinct endpoints a single call can need
+/// at once, the one case the free list cannot help with (nothing to
+/// reuse yet within that same call). Generous relative to any real
+/// function's realistic callback-parameter count; existing almost
+/// entirely as a checked, explicit resource bound rather than an
+/// anticipated real limit -- consistent with how this transport bounds
+/// other unboundeds (`V2_MAX_ARGS`, `LIND_EXTENT_EXPR_MAX_NODES`)
+/// elsewhere.
+const MAX_CALLBACK_PROXY_SLOTS: u64 = 128;
+const CALLBACK_PROXY_SLOTS_ENV: &str = "LIND_CALLBACK_PROXY_SLOTS";
+
+fn configured_callback_proxy_slot_limit() -> u64 {
+    // Defaults to MAX_CALLBACK_PROXY_SLOTS; set LIND_CALLBACK_PROXY_SLOTS
+    // to configure a smaller positive limit (e.g. to make exhaustion
+    // reachable in a test without actually allocating 128 endpoints).
+    env::var(CALLBACK_PROXY_SLOTS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|count| *count > 0)
+        .map(|count| count.min(MAX_CALLBACK_PROXY_SLOTS))
+        .unwrap_or(MAX_CALLBACK_PROXY_SLOTS)
+}
 
 /// Concurrency policy for a grate handler.
 ///
@@ -292,6 +321,43 @@ struct GrateWorker<T: 'static> {
     /// Before each call, the worker resets its `__stack_pointer` to this value
     /// so execution starts from a clean stack state within its own slot.
     stack_top: u32,
+
+    /// Free (currently unbound) callback-proxy slots this worker has
+    /// created, grouped by the proxy `Func`'s own fixed Wasm type --
+    /// `(params, results)`. A `Func`'s type cannot change after creation,
+    /// so a slot created for one callback shape can only ever be reused
+    /// for that SAME shape again; different shapes simply cannot share a
+    /// slot. `install_callback_proxies` removes a slot from here to bind
+    /// it to a call; `release_callback_proxies` clears the binding and
+    /// returns the slot here.
+    ///
+    /// Critically, the proxy `Func` installed at a slot's table index is
+    /// created EXACTLY ONCE, the first time that slot is grown, and never
+    /// again -- reused by rebinding `CallbackProxySlot::binding`, not by
+    /// calling `Func::new` again. A fresh host `Func` per callback-
+    /// bearing call (this field's predecessor) leaks regardless of table-
+    /// slot reuse: Wasmtime retains every `Func` ever created
+    /// (`push_box_host`) for the entire lifetime of the `Store`, with no
+    /// removal path -- reclaiming the TABLE slot alone does nothing to
+    /// bound that. A persistent, rebindable proxy per slot instead bounds
+    /// the number of `Func` objects this worker ever creates by the SAME
+    /// `MAX_CALLBACK_PROXY_SLOTS` cap that bounds the table, independent
+    /// of how many callback-bearing calls happen over this worker's
+    /// lifetime.
+    callback_proxy_pool:
+        HashMap<(Vec<threei::V2ValueType>, Vec<threei::V2ValueType>), Vec<CallbackProxySlot>>,
+
+    /// Counts how many DISTINCT callback-proxy slots this worker has ever
+    /// created, across every shape -- checked against
+    /// `configured_callback_proxy_slot_limit()` before creating another.
+    callback_proxy_grow_count: u64,
+
+    /// Replaceable retained endpoints, keyed by adapter export and argument.
+    /// Singleton re-registration rebinds the slot; NULL clears its binding.
+    /// Independent retained endpoints stay bound outside this lookup map.
+    /// Proxy indices are Store-bound despite shared guest memory, so retained
+    /// callbacks require a single-worker pool until worker affinity is supported.
+    retained_callback_slots: HashMap<(String, u32), CallbackProxySlot>,
 }
 
 /// Compute the base address of the stack region assigned to a specific worker.
@@ -766,6 +832,125 @@ impl<'a, T> Drop for ActiveCallGuard<'a, T> {
     }
 }
 
+/// Lowers one `V2ValueType` to Wasmtime's own `ValType` -- the inverse of
+/// `val_type_to_v2_value_type` below. `ValType` has no `PartialEq` (hence
+/// going through `V2ValueType`, which does, for every comparison in this
+/// file), so this direction exists only to build the proxy's actual
+/// `FuncType` once a shape has already been decided.
+fn v2_value_type_to_val_type(ty: threei::V2ValueType) -> ValType {
+    match ty {
+        threei::V2ValueType::I32 => ValType::I32,
+        threei::V2ValueType::I64 => ValType::I64,
+        threei::V2ValueType::F32 => ValType::F32,
+        threei::V2ValueType::F64 => ValType::F64,
+    }
+}
+
+/// Lowers a real, resolved Wasm value type to `V2ValueType`, or `None` if
+/// it's a value type the V2 transport (and so a callback signature, which
+/// reuses its vocabulary) cannot carry at all -- e.g. `v128` or a
+/// reference type. A real target callback using one of these is an
+/// "unsupported Wasm value type" rejection, the same condition
+/// `lib3i_v2_unsupported_signature_reason` in `linker.rs` checks for the
+/// OUTER function's own signature.
+fn val_type_to_v2_value_type(ty: &ValType) -> Option<threei::V2ValueType> {
+    match ty {
+        ValType::I32 => Some(threei::V2ValueType::I32),
+        ValType::I64 => Some(threei::V2ValueType::I64),
+        ValType::F32 => Some(threei::V2ValueType::F32),
+        ValType::F64 => Some(threei::V2ValueType::F64),
+        _ => None,
+    }
+}
+
+/// Lower a callback contract for comparison with the resolved function's ABI.
+/// Pointers use i32; generated guest trampolines handle their marshalling.
+/// Function-pointer results are rejected at registration.
+fn callback_signature_v2_values(
+    sig: &threei::CallbackSignature,
+) -> (Vec<threei::V2ValueType>, Vec<threei::V2ValueType>) {
+    let params = sig
+        .params
+        .iter()
+        .map(|p| match p {
+            threei::CallbackParamKind::Scalar(v) => *v,
+            threei::CallbackParamKind::Pointer => threei::V2ValueType::I32,
+        })
+        .collect();
+    let results = match sig.ret {
+        threei::CallbackRetKind::Void => Vec::new(),
+        threei::CallbackRetKind::Scalar(v) => vec![v],
+        threei::CallbackRetKind::FunctionPointer => {
+            unreachable!("function-pointer-returning callbacks are rejected at registration")
+        }
+    };
+    (params, results)
+}
+
+/// What a persistent callback-proxy slot (`CallbackProxySlot`) currently
+/// forwards to. `None` means the slot is free -- sitting in
+/// `GrateWorker::callback_proxy_pool`, not currently bound to any call.
+/// Rebound on every reuse; the proxy `Func` itself is never recreated.
+struct ProxyBinding {
+    /// `(source_cage, target)` while bound to a call.
+    current: Option<(u64, Func)>,
+}
+
+/// One persistent, reusable callback-proxy slot in this worker's own
+/// table. The proxy `Func` actually installed at `table_index` -- and so
+/// its Wasm type, `shape` -- is fixed for the slot's entire lifetime;
+/// `binding` is the only thing a reuse changes. See
+/// `GrateWorker::callback_proxy_pool`'s own doc for why this exists.
+#[derive(Clone)]
+struct CallbackProxySlot {
+    table_index: u64,
+    shape: (Vec<threei::V2ValueType>, Vec<threei::V2ValueType>),
+    binding: Arc<Mutex<ProxyBinding>>,
+}
+
+/// Undo log for retained bindings changed before the adapter begins execution.
+enum RetainedTouch {
+    /// Rollback removes any lookup entry and returns the uncommitted slot to the pool.
+    FreshInstall {
+        key: (String, u32),
+        slot: CallbackProxySlot,
+    },
+    /// Restore a previously committed binding after replacement or NULL reset.
+    Rebind {
+        slot: CallbackProxySlot,
+        previous: Option<(u64, Func)>,
+    },
+}
+
+impl<T: 'static> GrateWorker<T> {
+    /// Undo retained changes in reverse order, release ephemeral slots and reject.
+    /// Used for installer failures and later adapter-validation failures.
+    fn fail_install_callback_proxies<Out>(
+        &mut self,
+        installed: &[CallbackProxySlot],
+        touches: &[RetainedTouch],
+        reason: String,
+    ) -> Result<Out, String> {
+        for touch in touches.iter().rev() {
+            match touch {
+                RetainedTouch::FreshInstall { key, slot } => {
+                    self.retained_callback_slots.remove(key);
+                    slot.binding.lock().unwrap().current = None;
+                    self.callback_proxy_pool
+                        .entry(slot.shape.clone())
+                        .or_default()
+                        .push(slot.clone());
+                }
+                RetainedTouch::Rebind { slot, previous } => {
+                    slot.binding.lock().unwrap().current = *previous;
+                }
+            }
+        }
+        self.release_callback_proxies(installed);
+        Err(reason)
+    }
+}
+
 impl<T: 'static> GrateWorker<T> {
     /// Reset this worker’s stack pointer to the top of its private stack slot.
     ///
@@ -925,6 +1110,364 @@ impl<T: 'static> GrateWorker<T> {
         }
     }
 
+    /// Resolve caller table indices and validate callback ABIs before binding proxies.
+    /// DuringCall slots may share a same-call endpoint and return to the pool after
+    /// execution. Retained slots stay bound independently unless the contract opts
+    /// into singleton replacement. Lifetimes never share ephemeral ownership.
+    ///
+    /// Existing host Funcs are rebound to keep allocation bounded by the slot limit.
+    /// Returns translated arguments, ephemeral slots to release, and retained undo
+    /// records. The caller must keep the undo records until adapter validation passes.
+    /// Installation failures restore earlier bindings and release provisional slots.
+    fn install_callback_proxies(
+        &mut self,
+        adapter_export: &str,
+        source_cage: u64,
+        callback_params: &[threei::CallbackArgContract],
+        args: &[Val],
+    ) -> Result<(Vec<Val>, Vec<CallbackProxySlot>, Vec<RetainedTouch>), String> {
+        let mut args = args.to_vec();
+        let mut installed: Vec<CallbackProxySlot> = Vec::new();
+        // Same-call dedup contains only ephemeral endpoints.
+        let mut installed_this_call: Vec<(
+            i32,
+            Vec<threei::V2ValueType>,
+            Vec<threei::V2ValueType>,
+            CallbackProxySlot,
+        )> = Vec::new();
+        // Resolve the table only when allocating a new proxy slot.
+        let mut dest_table: Option<Table> = None;
+
+        // Resolve and ABI-check the source function while its frame is active.
+        let resolve_target = |raw_index: i32,
+                              expected_params: &[threei::V2ValueType],
+                              expected_results: &[threei::V2ValueType]|
+         -> Result<Func, String> {
+            match wasmtime::with_active_frame::<T, _>(source_cage, |mut store_a, table_a| {
+                let f = match table_a.get(&mut store_a, raw_index as u64) {
+                    Some(Ref::Func(Some(f))) => f,
+                    Some(Ref::Func(None)) => {
+                        return Err("callback table slot is null in the source cage".to_string());
+                    }
+                    Some(_) => {
+                        return Err("callback table slot is not a funcref".to_string());
+                    }
+                    None => {
+                        return Err("callback table index out of bounds in source cage".to_string());
+                    }
+                };
+                let real_ty = f.ty(&store_a);
+                let Some(real_params) = real_ty
+                    .params()
+                    .map(|t| val_type_to_v2_value_type(&t))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Err(
+                        "callback's real resolved type uses an unsupported Wasm value type"
+                            .to_string(),
+                    );
+                };
+                let Some(real_results) = real_ty
+                    .results()
+                    .map(|t| val_type_to_v2_value_type(&t))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Err(
+                        "callback's real resolved type uses an unsupported Wasm value type"
+                            .to_string(),
+                    );
+                };
+                if real_params != expected_params || real_results != expected_results {
+                    return Err(format!(
+                        "callback ABI mismatch: declared signature params={expected_params:?} \
+                         results={expected_results:?}, but the real callback's resolved type \
+                         is params={real_params:?} results={real_results:?}"
+                    ));
+                }
+                Ok(f)
+            }) {
+                Some(Ok(f)) => Ok(f),
+                Some(Err(reason)) => Err(reason),
+                None => Err(format!(
+                    "no active re-entry frame for source cage {source_cage}"
+                )),
+            }
+        };
+
+        // Keep rollback records until all pre-execution checks pass.
+        let mut retained_touches: Vec<RetainedTouch> = Vec::new();
+
+        for contract in callback_params {
+            let idx = contract.arg_index as usize;
+            let Some(&Val::I32(raw_index)) = args.get(idx) else {
+                return self.fail_install_callback_proxies(
+                    &installed,
+                    &retained_touches,
+                    format!("callback parameter {idx} is not present or not an I32 table index"),
+                );
+            };
+            // Only explicit singleton contracts may rebind an earlier endpoint.
+            let retained_key = (contract.signature.lifetime == threei::CallbackLifetime::Retained
+                && contract.signature.singleton)
+                .then(|| (adapter_export.to_string(), contract.arg_index));
+            let is_retained = contract.signature.lifetime == threei::CallbackLifetime::Retained;
+
+            // Later calls without callback arguments still need a source frame.
+            if is_retained {
+                wasmtime::mark_retained_callback_source(source_cage);
+            }
+
+            if raw_index == 0 {
+                if !contract.signature.nullable {
+                    return self.fail_install_callback_proxies(
+                        &installed,
+                        &retained_touches,
+                        format!(
+                            "callback parameter {idx} is null, but its declared signature is \
+                             not nullable"
+                        ),
+                    );
+                }
+                // A singleton NULL reset revokes its existing proxy binding.
+                if let Some(key) = &retained_key {
+                    if let Some(slot) = self.retained_callback_slots.get(key).cloned() {
+                        let previous = slot.binding.lock().unwrap().current;
+                        slot.binding.lock().unwrap().current = None;
+                        retained_touches.push(RetainedTouch::Rebind { slot, previous });
+                    }
+                }
+                continue;
+            }
+
+            let (expected_params, expected_results) =
+                callback_signature_v2_values(&contract.signature);
+
+            if let Some(key) = &retained_key {
+                if let Some(slot) = self.retained_callback_slots.get(key).cloned() {
+                    let target =
+                        match resolve_target(raw_index, &expected_params, &expected_results) {
+                            Ok(target) => target,
+                            Err(reason) => {
+                                return self.fail_install_callback_proxies(
+                                    &installed,
+                                    &retained_touches,
+                                    reason,
+                                );
+                            }
+                        };
+                    let previous = slot.binding.lock().unwrap().current;
+                    *slot.binding.lock().unwrap() = ProxyBinding {
+                        current: Some((source_cage, target)),
+                    };
+                    retained_touches.push(RetainedTouch::Rebind {
+                        slot: slot.clone(),
+                        previous,
+                    });
+                    args[idx] = Val::I32(slot.table_index as i32);
+                    continue;
+                }
+            }
+
+            // A retained endpoint must never inherit a slot released after this call.
+            if !is_retained {
+                if let Some((.., cached_slot)) =
+                    installed_this_call.iter().find(|(r, p, res, _)| {
+                        *r == raw_index && *p == expected_params && *res == expected_results
+                    })
+                {
+                    args[idx] = Val::I32(cached_slot.table_index as i32);
+                    continue;
+                }
+            }
+
+            let target = match resolve_target(raw_index, &expected_params, &expected_results) {
+                Ok(target) => target,
+                Err(reason) => {
+                    return self.fail_install_callback_proxies(
+                        &installed,
+                        &retained_touches,
+                        reason,
+                    );
+                }
+            };
+
+            let shape_key = (expected_params.clone(), expected_results.clone());
+            let slot = match self
+                .callback_proxy_pool
+                .get_mut(&shape_key)
+                .and_then(|free| free.pop())
+            {
+                Some(reused) => reused,
+                None => {
+                    let limit = configured_callback_proxy_slot_limit();
+                    if self.callback_proxy_grow_count >= limit {
+                        return self.fail_install_callback_proxies(
+                            &installed,
+                            &retained_touches,
+                            format!(
+                                "callback proxy table exhausted: already at the configured \
+                                 limit of {limit} slot(s)"
+                            ),
+                        );
+                    }
+
+                    // Created exactly once for this slot's entire lifetime.
+                    // The closure never captures `target`/`source_cage`
+                    // directly -- it reads them back out of `binding` on
+                    // every invocation, so the SAME `Func` keeps serving
+                    // every future reuse of this slot, for every call,
+                    // without Wasmtime ever being asked to retain another
+                    // one (see `callback_proxy_pool`'s doc for why that
+                    // matters).
+                    let binding = Arc::new(Mutex::new(ProxyBinding { current: None }));
+                    let binding_for_closure = Arc::clone(&binding);
+                    let proxy_param_types: Vec<ValType> = expected_params
+                        .iter()
+                        .map(|v| v2_value_type_to_val_type(*v))
+                        .collect();
+                    let proxy_result_types: Vec<ValType> = expected_results
+                        .iter()
+                        .map(|v| v2_value_type_to_val_type(*v))
+                        .collect();
+                    let proxy_ty =
+                        FuncType::new(self.store.engine(), proxy_param_types, proxy_result_types);
+                    let proxy = Func::new(
+                        &mut self.store,
+                        proxy_ty,
+                        move |_caller: Caller<'_, T>, params, results| {
+                            let bound = binding_for_closure.lock().unwrap().current;
+                            match bound {
+                                Some((source_cage, target)) => {
+                                    match wasmtime::with_active_frame::<T, _>(
+                                        source_cage,
+                                        |store_a, _table_a| target.call(store_a, params, results),
+                                    ) {
+                                        Some(inner) => inner,
+                                        None => Err(wasmtime::Error::msg(format!(
+                                            "callback proxy: no active re-entry frame for cage \
+                                             {source_cage}"
+                                        ))),
+                                    }
+                                }
+                                None => Err(wasmtime::Error::msg(
+                                    "callback proxy invoked while unbound: its call has \
+                                     already finished"
+                                        .to_string(),
+                                )),
+                            }
+                        },
+                    );
+                    // `Func::new` above has already retained `proxy` in
+                    // this `Store` for its entire lifetime, unconditionally
+                    // and regardless of what happens below -- Wasmtime
+                    // gives no way to un-retain it on a later failure. The
+                    // cap must therefore be charged here, immediately,
+                    // rather than after the table operations below
+                    // succeed: otherwise repeated table-growth failures
+                    // would each retain another `Func` without ever
+                    // consuming the limit that exists to bound exactly
+                    // that.
+                    self.callback_proxy_grow_count += 1;
+
+                    let table = match dest_table {
+                        Some(table) => table,
+                        None => {
+                            let Some(Extern::Table(table)) = self
+                                .instance
+                                .get_export(&mut self.store, "__indirect_function_table")
+                            else {
+                                return self.fail_install_callback_proxies(
+                                    &installed,
+                                    &retained_touches,
+                                    "this grate's module does not export \
+                                     __indirect_function_table"
+                                        .to_string(),
+                                );
+                            };
+                            dest_table = Some(table);
+                            table
+                        }
+                    };
+                    let table_index = match table.grow(&mut self.store, 1, Ref::Func(None)) {
+                        Ok(grown) => grown,
+                        Err(e) => {
+                            return self.fail_install_callback_proxies(
+                                &installed,
+                                &retained_touches,
+                                format!("callback proxy table growth failed: {e:#}"),
+                            );
+                        }
+                    };
+                    if let Err(e) = table.set(&mut self.store, table_index, Ref::Func(Some(proxy)))
+                    {
+                        return self.fail_install_callback_proxies(
+                            &installed,
+                            &retained_touches,
+                            format!("callback proxy table install failed: {e:#}"),
+                        );
+                    }
+
+                    CallbackProxySlot {
+                        table_index,
+                        shape: shape_key,
+                        binding,
+                    }
+                }
+            };
+
+            *slot.binding.lock().unwrap() = ProxyBinding {
+                current: Some((source_cage, target)),
+            };
+
+            let table_index = slot.table_index;
+            args[idx] = Val::I32(table_index as i32);
+            if is_retained {
+                // Singleton endpoints are discoverable for replacement; independent
+                // endpoints remain bound through their installed table entries.
+                if let Some(key) = retained_key {
+                    self.retained_callback_slots
+                        .insert(key.clone(), slot.clone());
+                    retained_touches.push(RetainedTouch::FreshInstall { key, slot });
+                } else {
+                    retained_touches.push(RetainedTouch::FreshInstall {
+                        key: (adapter_export.to_string(), contract.arg_index),
+                        slot,
+                    });
+                }
+            } else {
+                installed.push(slot.clone());
+                installed_this_call.push((raw_index, expected_params, expected_results, slot));
+            }
+        }
+        Ok((args, installed, retained_touches))
+    }
+
+    /// Clears each listed slot's binding back to unbound and returns it to
+    /// `callback_proxy_pool`, keyed by its own shape, for a later call to
+    /// rebind. Called once a call `install_callback_proxies` installed
+    /// proxies for has finished, regardless of whether it succeeded, was
+    /// rejected, or trapped -- cleanup must not depend on the call's
+    /// outcome, only on whether a proxy was installed for it.
+    ///
+    /// Never touches this worker's table: the proxy `Func` a slot wraps,
+    /// once created, stays installed at `table_index` for the rest of
+    /// this worker's lifetime (see `callback_proxy_pool`'s own doc) --
+    /// only the slot's binding changes across reuses. Clearing it here,
+    /// rather than leaving the stale `(source_cage, target)` pair in
+    /// place until the next bind overwrites it, means a proxy invocation
+    /// that somehow reaches this table index while the slot sits in the
+    /// free pool errors with "invoked while unbound" instead of
+    /// forwarding into a call that has already finished.
+    fn release_callback_proxies(&mut self, slots: &[CallbackProxySlot]) {
+        for slot in slots {
+            slot.binding.lock().unwrap().current = None;
+            self.callback_proxy_pool
+                .entry(slot.shape.clone())
+                .or_default()
+                .push(slot.clone());
+        }
+    }
+
     /// Run one V2 (variable-width) grate request inside this worker: resolve
     /// (and cache) the registered adapter export, then call it with dynamic
     /// argument/result vectors -- no process-global mutable argument buffer,
@@ -940,29 +1483,69 @@ impl<T: 'static> GrateWorker<T> {
         self.reset_worker_stack();
         self.seed_errno_before_call();
 
-        let adapter =
+        // Resolved before the adapter lookup below: both mutably borrow
+        // `self` (the proxy installer through `self.store`/`self.instance`,
+        // the cache lookup through `self.v2_adapter_cache`), and the
+        // adapter lookup's result stays borrowed from `self` for the rest
+        // of this function, so the two calls cannot be interleaved.
+        let mut installed_proxies: Vec<CallbackProxySlot> = Vec::new();
+        // Adapter validation can still reject after proxies have been installed.
+        let mut retained_touches: Vec<RetainedTouch> = Vec::new();
+        let args_owned;
+        let args = if registration.callback_params.is_empty() {
+            args
+        } else {
+            match self.install_callback_proxies(
+                &registration.adapter_export,
+                source_cage,
+                &registration.callback_params,
+                args,
+            ) {
+                Ok((replaced, installed, touches)) => {
+                    installed_proxies = installed;
+                    retained_touches = touches;
+                    args_owned = replaced;
+                    &args_owned
+                }
+                Err(reason) => return v2_adapter::V2CallOutcome::Rejected(reason),
+            }
+        };
+
+        let outcome =
             match self
                 .v2_adapter_cache
                 .resolve(&mut self.store, &self.instance, registration)
             {
-                Ok(a) => a,
+                Ok(adapter) => match v2_adapter::call_v2_adapter(
+                    &mut self.store,
+                    adapter,
+                    source_cage,
+                    registration.grate_cage,
+                    args,
+                ) {
+                    Ok(results) => v2_adapter::V2CallOutcome::Ok(results),
+                    Err(e) => v2_adapter::V2CallOutcome::Trapped(format!(
+                        "V2 adapter trapped in worker {}: {e:#}",
+                        self.worker_id
+                    )),
+                },
                 Err(rejection) => {
-                    return v2_adapter::V2CallOutcome::Rejected(rejection.to_string());
+                    // The adapter has not run: undo bindings and release provisional
+                    // slots. Clearing the list prevents a second release below.
+                    let reason = self
+                        .fail_install_callback_proxies::<()>(
+                            &installed_proxies,
+                            &retained_touches,
+                            rejection.to_string(),
+                        )
+                        .unwrap_err();
+                    installed_proxies.clear();
+                    v2_adapter::V2CallOutcome::Rejected(reason)
                 }
             };
-        let outcome = match v2_adapter::call_v2_adapter(
-            &mut self.store,
-            adapter,
-            source_cage,
-            registration.grate_cage,
-            args,
-        ) {
-            Ok(results) => v2_adapter::V2CallOutcome::Ok(results),
-            Err(e) => v2_adapter::V2CallOutcome::Trapped(format!(
-                "V2 adapter trapped in worker {}: {e:#}",
-                self.worker_id
-            )),
-        };
+
+        // Release ephemeral slots on both success and trap; retained bindings persist.
+        self.release_callback_proxies(&installed_proxies);
 
         self.relay_errno_after_call();
 
@@ -1051,6 +1634,9 @@ where
         memory,
         stack_base,
         stack_top,
+        callback_proxy_pool: HashMap::new(),
+        callback_proxy_grow_count: 0,
+        retained_callback_slots: HashMap::new(),
     })
 }
 

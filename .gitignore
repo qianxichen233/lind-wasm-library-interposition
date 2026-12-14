@@ -53,6 +53,7 @@ tests/grate-tests/lib-interpose/full-libm/generated/
 /tests/grate-tests/lib-interpose/auto-v2wide/handle_v2_grate.c
 /tests/grate-tests/lib-interpose/auto-openblas-v2wide/daxpby_v2_adapter.c
 /tests/grate-tests/lib-interpose/auto-v2wide-abi/combine_v2_adapter.c
+/tests/grate-tests/lib-interpose/destbuf-ptr-callback-generated/xerbla_like_v2_grate.c
 
 # Local library-interposition research and working notes
 /impl-log.md

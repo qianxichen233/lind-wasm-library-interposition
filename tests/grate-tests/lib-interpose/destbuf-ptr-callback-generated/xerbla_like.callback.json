@@ -1,0 +1,27 @@
+{
+  "module": "xerbla_like",
+  "function_count": 1,
+  "functions": [
+    {
+      "name": "library_call_xerbla_like",
+      "decision": "marshal",
+      "ret": {"kind": "scalar", "type": "int", "size": 4},
+      "args": [
+        {"kind": "scalar", "type": "int", "size": 4},
+        {
+          "kind": "callback",
+          "signature_id": "xerbla_like_handler",
+          "lifetime": "during_call",
+          "nullable": true,
+          "reentry_policy": "same_thread_only",
+          "params": [
+            {"kind": "ptr", "dir": "in", "size_kind": "from_arg", "size_arg_index": 2},
+            {"kind": "ptr", "dir": "inout", "size_kind": "const", "const_size": 4},
+            {"kind": "scalar", "scalar_type": "int32"}
+          ],
+          "ret": {"kind": "void"}
+        }
+      ]
+    }
+  ]
+}

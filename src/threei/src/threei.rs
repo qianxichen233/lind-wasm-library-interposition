@@ -9,7 +9,9 @@ use once_cell::sync::Lazy;
 use std::sync::RwLock;
 use sysdefs::constants::err_const::Errno;
 use sysdefs::constants::lind_platform_const;
-use sysdefs::constants::{PROT_READ, PROT_WRITE}; // Used in `copy_data_between_cages`
+use sysdefs::constants::{
+    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MMAP_SYSCALL, PROT_READ, PROT_WRITE,
+}; // PROT_READ/PROT_WRITE used in `copy_data_between_cages`; the rest in `reserve_destination_buffer`
 use sysdefs::lind_log;
 use typemap::datatype_conversion::sc_convert_uaddr_to_host;
 
@@ -1030,6 +1032,92 @@ pub fn copy_data_between_cages(
 
     // Return destination address as success indicator
     destaddr
+}
+
+/***************************** reserve_destination_buffer *****************************/
+
+/// Reserves `bytes` (aligned to `alignment`) of readable/writable,
+/// non-executable storage inside `target_cage`'s own destination arena,
+/// for a stub running elsewhere that needs to copy pointer-bearing data
+/// into `target_cage` before invoking a function there with pointers
+/// valid in it. See `cage::reserve_destination`'s own doc for the
+/// underlying primitive and its exact failure conditions.
+///
+/// Arguments (following the make_syscall convention):
+///   arg1 = target_cage — the cage whose destination arena receives the
+///          reservation
+///   arg2 = bytes       — size of the block to reserve
+///   arg3 = alignment   — required alignment: a power of two, at most the
+///          host page size
+///
+/// Returns the reserved wasm32 address inside `target_cage`'s own address
+/// space, or 0 on any rejection (unknown cage, invalid alignment,
+/// overflow, exhaustion, or a first-time mapping failure).
+/// `cage::reserve_destination` itself never returns 0 on success, so 0 is
+/// an unambiguous failure sentinel here -- the caller-side wrapper treats
+/// it the same way (see `reserve_destination_buffer` in `lind_syscall.c`).
+pub fn reserve_destination_buffer(
+    _self_cageid: u64,
+    _target_cageid: u64,
+    target_cage: u64,
+    _arg1cage: u64,
+    bytes: u64,
+    _arg2cage: u64,
+    alignment: u64,
+    _arg3cage: u64,
+    _arg4: u64,
+    _arg4cage: u64,
+    _arg5: u64,
+    _arg5cage: u64,
+    _arg6: u64,
+    _arg6cage: u64,
+) -> u64 {
+    let Ok(bytes) = u32::try_from(bytes) else {
+        eprintln!("[3i|reserve_destination_buffer] bytes {bytes} exceeds a u32");
+        return 0;
+    };
+    let Ok(alignment) = u32::try_from(alignment) else {
+        eprintln!("[3i|reserve_destination_buffer] alignment {alignment} exceeds a u32");
+        return 0;
+    };
+    // The arena's one-time backing mapping, on first use, is created the
+    // same way the stack-arena setup in wasmtime::runtime::instance maps a
+    // cage's own memory at instantiation: a real MAP_FIXED anonymous mmap
+    // issued through make_syscall(MMAP_SYSCALL, ...) rather than a raw
+    // libc::mmap call, so it goes through the exact same host path (and
+    // vmmap registration) a guest's own mmap() call would. `cage` cannot
+    // call make_syscall itself (this crate depends on `cage`, not the
+    // other way around), so it is supplied here as a closure.
+    let create_mapping = |cageid: u64, useraddr: u32, length: u32| {
+        // This mmap is expected to reach RawPOSIX, which does not reserve
+        // destination buffers. The arena mutex is held here, so this path
+        // must not reenter reservation for the same destination cage.
+        make_syscall(
+            cageid,
+            MMAP_SYSCALL as u64,
+            0,
+            cageid,
+            useraddr as u64,
+            cageid,
+            length as u64,
+            cageid,
+            (PROT_READ | PROT_WRITE) as u64,
+            cageid,
+            (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as u64,
+            cageid,
+            (0u64).wrapping_sub(1),
+            cageid,
+            0,
+            cageid,
+        )
+    };
+    match cage::reserve_destination(target_cage, bytes, alignment, create_mapping) {
+        Ok(addr) => addr as u64,
+        Err(reason) => {
+            eprintln!("[3i|reserve_destination_buffer] rejected: {reason:?}");
+            0
+        }
+    }
 }
 
 /***************************** register_lib_handler *****************************/
